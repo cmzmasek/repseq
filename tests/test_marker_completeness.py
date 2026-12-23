@@ -890,3 +890,26 @@ def test_the_concatenation_note_accounts_for_every_cause():
     text = qc.summary()
     assert "3 via HMM" in text and "2 via length" in text
     assert "5 via 5'-partial marker" in text
+
+
+def test_a_listed_partial_segment_is_waived_without_protect_qc():
+    """Listing a partial-gene record waives the marker-quality checks on its
+    own. The segmented stage used to apply its keep-list only when
+    `overrides.protect_qc` was on, so the waiver never reached a segmented
+    isolate and the isolate was dropped."""
+    seqs = _isolate("part", np_first="K")
+    next(s for s in seqs if s.id == "part_5").partial_record = True
+    cfg = _seg_cfg()
+    assert not (cfg.get("overrides") or {}).get("protect_qc")
+    qc = QCReport()
+    assert _run_marker_quality_qc(seqs, cfg, qc, None) == seqs
+    assert qc.removed_marker_completeness == 0
+    assert _details(qc) == {}
+    # Recorded for the whole isolate, and credited to the right setting.
+    assert {p["id"] for p in qc.protected} == {s.id for s in seqs}
+    assert {p["via"] for p in qc.protected} == {"partial_records"}
+    assert {p["stage"] for p in qc.protected} == {"marker_quality"}
+
+    # The same isolate with nothing listed is still dropped.
+    qc = QCReport()
+    assert _run_marker_quality_qc(_isolate("part", np_first="K"), cfg, qc, None) == []

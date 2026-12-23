@@ -57,7 +57,9 @@ from ..clustering.marker import (
 from ..config import get_virus_config
 from ..hmm.runner import cds_satisfies_token, parse_hmm_token
 from ..models import Sequence
-from ..overrides import ProtectionPolicy
+from ..overrides import (
+    ProtectionPolicy, partial_record_ids, record_ids, record_is_partial,
+)
 from ..segmented.completeness import resolve_segment_marker
 from .coloring import build_color_scheme
 from .pipeline import PhyloError, _build_tree
@@ -568,6 +570,17 @@ def build_extra_pick_context(cfg: dict[str, Any], hmm_active: bool) -> ExtraPick
     )
 
 
+def partial_in_scope(rep: Sequence, segment: Optional[str]) -> bool:
+    """Is the record searched for a ``segment``-scoped spec a listed
+    partial-gene record? Per segment for a segmented isolate (only the
+    partial segment's proteins are fragments), else the record itself."""
+    if segment is not None:
+        for seg in getattr(rep, "concat_segments", None) or []:
+            if seg.segment == segment:
+                return bool(getattr(seg, "partial_record", False))
+    return record_is_partial(rep)
+
+
 def pick_extra_cds(
     proteins: list[dict],
     family_label: str,
@@ -576,6 +589,8 @@ def pick_extra_cds(
     segment: Optional[str],
     ctx: ExtraPickContext,
     exempt: Exempt = False,
+    *,
+    waive_restrictions: bool = False,
 ) -> tuple[Optional[dict], list[tuple[dict, str]]]:
     """Pick one CDS for an ``extra_protein`` spec; return ``(cds, set_aside)``.
 
@@ -585,7 +600,12 @@ def pick_extra_cds(
 
     Same chain as :func:`pick_marker_cds` (HMM-first when the spec has
     ``hmms:`` and the tier ran, else alias) plus the two guards described
-    above. ``set_aside`` lists ``(cds, reason)`` for every CDS that WOULD
+    above. ``waive_restrictions`` (the proteins belong to a listed
+    partial-gene record — :func:`partial_in_scope`) lifts the ``length_aa``
+    and Met-start restrictions, exactly as listing the record lifts them for
+    a cluster marker: a fragment's accessory protein is short and
+    5'-partial by construction, and without this it reached the marker tree
+    but never an ``extra_protein`` tree. ``set_aside`` lists ``(cds, reason)`` for every CDS that WOULD
     have been a candidate for this spec (satisfies its tokens / matches an
     alias) but was withheld — so a caller can surface likely GenBank
     mislabels to the user. Callers that only need the pick ignore it.
@@ -604,6 +624,8 @@ def pick_extra_cds(
         CONSEQUENCE differs, since a missing accessory protein is simply
         absent rather than a drop.
         """
+        if waive_restrictions:
+            return None
         if not _within_bounds(p, bounds):
             return f"outside length_aa {format_length_bounds(bounds)}"
         if met_required and not starts_with_met(p):
@@ -642,6 +664,17 @@ def pick_extra_cds(
         elif id(p) not in elig_ids:
             set_aside.append((p, _withheld(p) or ""))
     return cds, set_aside
+
+
+def _partial_floor_for(rep: Sequence, cfg: dict) -> Optional[int]:
+    """Relaxed parent-CDS floor for a listed partial record, else ``None``
+    (use the spec's own ``min_peptides_hit``). See
+    :class:`repseq.overrides.PartialRecordPolicy`."""
+    from ..overrides import PartialRecordPolicy
+
+    if record_is_partial(rep):
+        return PartialRecordPolicy.from_cfg(cfg or {}).min_peptides_hit
+    return None
 
 
 def collect_family_specs(
@@ -686,6 +719,24 @@ def collect_family_specs(
                 continue
             specs.append((_family_label(entry.get("name"), tokens, None), tokens, None))
     return specs
+
+
+def partial_owner_ids(rep: Sequence, cds: Optional[dict]) -> list[str]:
+    """Ids of the listed partial-gene record(s) that ``cds`` comes from;
+    empty when its owner is a full-length record.
+
+    For a segmented isolate the answer is per SEGMENT: an isolate whose S
+    segment is a fragment still has a full-length L, and must sit in the L
+    tree's backbone as an ordinary leaf, not be fitted on and marked
+    ``[partial]`` there. Falls back to the any-segment rule when the owner
+    cannot be identified (a non-segmented record).
+    """
+    segs = getattr(rep, "concat_segments", None) or []
+    if cds is not None:
+        for seg in segs:
+            if any(p is cds for p in (seg.proteins or [])):
+                return record_ids(seg) if seg.partial_record else []
+    return partial_record_ids(rep)
 
 
 def _segment_proteins(rep: Sequence, segment: Optional[str]) -> list[dict]:
@@ -965,12 +1016,14 @@ def _build_specs_trees(
         leaf_reps: list[Sequence] = []
         bodies: dict[str, str] = {}
         leaf_protein_ids: dict[str, set[str]] = {}
+        leaf_partial: dict[str, list[str]] = {}
         for rep in representatives:
             if extra_ctx is not None:
                 cds, _set_aside = pick_extra_cds(
                     _segment_proteins(rep, segment),
                     family_label, tokens, aliases, segment, extra_ctx,
                     partial(extra_ctx.exempt, rep),
+                    waive_restrictions=partial_in_scope(rep, segment),
                 )
             else:
                 cds = marker_ctx.pick(
@@ -981,6 +1034,9 @@ def _build_specs_trees(
                 continue
             leaf_reps.append(rep)
             bodies[rep.id] = cds["sequence"]
+            _owners = partial_owner_ids(rep, cds)
+            if _owners:
+                leaf_partial[rep.id] = _owners
             pid = cds.get("protein_id")
             if pid:
                 leaf_protein_ids[rep.id] = {pid}
@@ -1016,6 +1072,7 @@ def _build_specs_trees(
                 basis_family=family_label,
                 basis_segment=segment,
                 basis_architecture=(" OR ".join(tokens) if tokens else None),
+                partial_sources=leaf_partial,
             )
         except PhyloError as exc:
             logger.warning("[%s] family %s failed: %s", label, family_label, exc)
@@ -1341,14 +1398,22 @@ def run_polyprotein_phylogeny(
         # identification depends on the whole peptide set.
         per_rep_slices: dict[str, list] = {}
         per_rep_parent: dict[str, dict] = {}
+        parent_partial: dict[str, list[str]] = {}
         for rep in representatives:
             proteins = _proteins_for_segment(rep, spec.segment)
             parent_cds, sliced_list = slice_polyprotein(
                 proteins, spec, overlap_tolerance=tol,
+                min_peptides_hit=_partial_floor_for(rep, cfg),
             )
             per_rep_slices[rep.id] = sliced_list
             if parent_cds is not None:
                 per_rep_parent[rep.id] = parent_cds
+                # Decided on the ORIGINAL rep: the per-leaf copies made
+                # below drop concat_segments, and with them the segment
+                # that says whether this CDS came from a partial record.
+                _owners = partial_owner_ids(rep, parent_cds)
+                if _owners:
+                    parent_partial[rep.id] = _owners
 
         for pep_idx, pep in enumerate(spec.peptides):
             family_label = f"{_sanitize(spec.name)}_{_sanitize(pep.name)}"
@@ -1410,6 +1475,10 @@ def run_polyprotein_phylogeny(
                     mafft_use_auto=pp_mafft_auto,
                     domain_architecture=emit_domains,
                     trimal_settings=pp_cfg.get("trimal"),
+                    partial_sources={
+                        r.id: parent_partial[r.id] for r in leaf_reps
+                        if r.id in parent_partial
+                    },
                     basis_role="peptide",
                     basis_family=pep.name,
                     basis_parent=spec.name,
@@ -1484,6 +1553,10 @@ def run_polyprotein_phylogeny(
                         mafft_use_auto=pp_mafft_auto,
                         domain_architecture=emit_domains,
                         trimal_settings=pp_cfg.get("trimal"),
+                        partial_sources={
+                            r.id: parent_partial[r.id] for r in leaf_reps
+                            if r.id in parent_partial
+                        },
                         basis_role="polyprotein",
                         basis_family=spec.name,
                         basis_segment=spec.segment,
@@ -1502,7 +1575,87 @@ def run_polyprotein_phylogeny(
             f"no polyprotein peptide or whole-polyprotein CDS had >= "
             f"{min_taxa} representatives — nothing built{detail}"
         )
+
+    peptide_inc = _write_peptide_incongruence_table(
+        built, sub_dir, out_dir, prefix, cfg,
+    )
+    if peptide_inc is not None:
+        written.append(peptide_inc)
     return written
+
+
+def _write_peptide_incongruence_table(
+    built_labels: list[str],
+    sub_dir: Path,
+    out_dir: Path,
+    prefix: str,
+    cfg: dict[str, Any],
+) -> Optional[Path]:
+    """Pairwise unrooted-RF table across the polyprotein PEPTIDE trees.
+
+    Opt-in (``phylo.per_protein.peptide_incongruence``) and written to its own
+    file, ``{prefix}_peptide_incongruence.tsv``, rather than folded into
+    ``{prefix}_incongruence.tsv``. That table compares whole-genome markers —
+    different genes across a genome — and peptides of one polyprotein are a
+    different question, so merging them would silently change its meaning for
+    every existing config.
+
+    The reason to switch this on is a genome that IS a single ORF. For a
+    picornavirus or a flavivirus the mature peptides ARE the genes, so
+    peptide-vs-peptide and peptide-vs-genome incongruence is precisely the
+    recombination signal — and with the table off it has to be recomputed by
+    hand after every run.
+
+    The whole-genome tree (2E), the codon tree (2M) and any whole-polyprotein
+    trees are added as extra rows when they exist, so a peptide can be
+    compared against the backbone as well as against its siblings.
+
+    Soft-fail, like its sibling: returns the path written, or None when
+    disabled, when fewer than two trees exist, or on any error.
+    """
+    pp_cfg = ((cfg or {}).get("phylo", {}) or {}).get("per_protein", {}) or {}
+    if not pp_cfg.get("peptide_incongruence", False):
+        return None
+    try:
+        trees: list[tuple[str, Path, Path]] = [
+            (
+                label,
+                sub_dir / f"{label}_tree.nwk",
+                sub_dir / f"{label}_tree_id_map.tsv",
+            )
+            for label in built_labels
+        ]
+        # Backbone trees live in out_dir, written by the steps that run
+        # before this one.
+        for label, stem in (
+            ("GENOME", f"{prefix}_tree"),
+            ("CODON", f"{prefix}_codon_tree"),
+        ):
+            nwk = out_dir / f"{stem}.nwk"
+            id_map = out_dir / f"{stem}_id_map.tsv"
+            if nwk.exists() and id_map.exists():
+                trees.append((label, nwk, id_map))
+
+        trees = [t for t in trees if t[1].exists() and t[2].exists()]
+        if len(trees) < 2:
+            return None
+        from .incongruence import compute_incongruence, write_incongruence_tsv
+
+        rows = compute_incongruence(trees)
+        if not rows:
+            return None
+        inc_path = sub_dir / f"{prefix}_peptide_incongruence.tsv"
+        write_incongruence_tsv(rows, inc_path)
+        logger.info(
+            "[polyprotein] wrote pairwise peptide incongruence table "
+            "(%d pair(s)): %s", len(rows), inc_path,
+        )
+        return inc_path
+    except Exception as exc:  # never let a metric bug void the trees
+        logger.warning(
+            "[polyprotein] peptide incongruence table failed: %s", exc,
+        )
+        return None
 
 
 def run_per_segment_phylogeny(
@@ -1556,6 +1709,7 @@ def run_per_segment_phylogeny(
     for seg_name in segments:
         leaf_reps: list[Sequence] = []
         bodies: dict[str, str] = {}
+        leaf_partial: dict[str, list[str]] = {}
         for rep in representatives:
             seg_seq = None
             for sub in rep.concat_segments or []:
@@ -1566,6 +1720,8 @@ def run_per_segment_phylogeny(
                 continue
             leaf_reps.append(rep)
             bodies[rep.id] = seg_seq.sequence
+            if getattr(seg_seq, "partial_record", False):
+                leaf_partial[rep.id] = record_ids(seg_seq)
 
         if len(leaf_reps) < min_taxa:
             sparse.append(f"{seg_name} ({len(leaf_reps)})")
@@ -1596,6 +1752,7 @@ def run_per_segment_phylogeny(
                 trimal_settings=(cfg.get("phylo", {}) or {}).get("trimal"),
                 basis_role="segment_nt",
                 basis_segment=seg_name,
+                partial_sources=leaf_partial,
             )
         except PhyloError as exc:
             logger.warning("[per-segment] %s failed: %s", seg_name, exc)

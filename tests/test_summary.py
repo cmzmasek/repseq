@@ -1182,6 +1182,220 @@ def test_render_summary_describes_per_segment_section_when_2h_ran(
 
 
 # ---------------------------------------------------------------------------
+# Codon-aware NT tree prose (v0.83.0). _summary.md feeds Methods sections, so
+# these assert the claims a reader would quote, not just that text appeared.
+# ---------------------------------------------------------------------------
+
+def test_render_summary_describes_the_codon_tree(make_seq, tmp_path):
+    cfg = _base_cfg(tmp_path)
+    cfg["phylo"] = {"tool": "auto", "codon_tree": {"enabled": True}}
+    md = render_summary(
+        cfg, _qc(), _result(make_seq), ["a.fasta"],
+        phylo_ran=True, codon_ran=True,
+    )
+    assert "codon-aware nucleotide tree" in md
+    assert "{prefix}_codon_tree.xml" in md
+    # The method must be stated, not implied: back-translation, not NT MSA.
+    assert "back-translated" in md
+    assert "one codon per aligned residue" in md
+    # And the reason it matters.
+    assert "rests on the protein alignment" in md
+    # ...without an unconditional claim that the two trees share columns:
+    # that depends on the path that ran, and is stated separately.
+    assert "share their" not in md
+    # The derivation must be disclosed, with its audit file.
+    assert "{prefix}_codon_backtranslation.tsv" in md
+    assert "100%" in md          # min_aa_identity 1.0, rendered as a percent
+    # At-a-glance row.
+    assert "Codon NT tree" in md
+
+
+def test_codon_prose_explains_the_codon_position_partition(make_seq, tmp_path):
+    cfg = _base_cfg(tmp_path)
+    cfg["phylo"] = {
+        "tool": "auto",
+        "codon_tree": {"enabled": True, "partition": "codon_position"},
+    }
+    md = render_summary(
+        cfg, _qc(), _result(make_seq), ["a.fasta"],
+        phylo_ran=True, codon_ran=True,
+    )
+    assert "partitioned by **codon position**" in md
+    # The saturation caveat is the scientific point of the partition.
+    assert "saturated" in md
+    assert "within-species" in md
+
+
+def test_codon_prose_reports_partition_none(make_seq, tmp_path):
+    cfg = _base_cfg(tmp_path)
+    cfg["phylo"] = {
+        "tool": "auto",
+        "codon_tree": {"enabled": True, "partition": "none"},
+    }
+    md = render_summary(
+        cfg, _qc(), _result(make_seq), ["a.fasta"],
+        phylo_ran=True, codon_ran=True,
+    )
+    assert "single substitution model" in md
+    assert "partitioned by **codon position**" not in md
+
+
+def test_codon_prose_reports_a_partition_that_was_dropped(make_seq, tmp_path):
+    """FastTree cannot take a partition. When it was pinned, the driver drops
+    the partition and records that; the Methods text must follow the record,
+    not the config."""
+    cfg = _base_cfg(tmp_path)
+    cfg["phylo"] = {
+        "tool": "fasttree",
+        "codon_tree": {"enabled": True, "partition": "codon_position"},
+    }
+    cfg["_codon_runtime"] = {"partition": "none"}
+    md = render_summary(
+        cfg, _qc(), _result(make_seq), ["a.fasta"],
+        phylo_ran=True, codon_ran=True,
+    )
+    assert "partitioned by **codon position**" not in md
+    assert "partitioned by codon position" not in md
+    assert "**not applied**" in md
+
+
+def test_codon_prose_states_whether_columns_match_the_protein_tree(
+    make_seq, tmp_path,
+):
+    """The shared-columns claim must follow what RAN, not what was configured.
+
+    `phylo.trimal.enabled` says trimming was asked for; it does not say trimAl
+    was reachable. If it was not, the Python fallback keeps every column and
+    the two trees do not share them — so a Methods paragraph claiming the
+    controlled comparison would be false. The codon driver records the path it
+    took in `cfg["_codon_runtime"]["method"]`; these three cases are the three
+    things that paragraph may say.
+    """
+    base = {"tool": "auto", "codon_tree": {"enabled": True}}
+
+    # 1. Configured AND trimAl actually back-translated: columns are shared.
+    cfg = _base_cfg(tmp_path)
+    cfg["phylo"] = {**base, "trimal": {"enabled": True}}
+    cfg["_codon_runtime"] = {
+        "method": "trimAl -backtrans -automated1 "
+                  "(columns match the protein tree)",
+    }
+    md = render_summary(
+        cfg, _qc(), _result(make_seq), ["a.fasta"],
+        phylo_ran=True, codon_ran=True,
+    )
+    assert "trimal -backtrans" in md
+    assert "exactly the same" in md
+
+    # 2. Configured but trimAl did NOT run: the claim must be withdrawn, and
+    #    the reader warned, not left with the stronger sentence.
+    cfg = _base_cfg(tmp_path)
+    cfg["phylo"] = {**base, "trimal": {"enabled": True}}
+    cfg["_codon_runtime"] = {
+        "method": "python back-translation after trimAl could not be "
+                  "used (every codon column kept, so NOT column-matched "
+                  "to the trimmed protein tree)",
+    }
+    md = render_summary(
+        cfg, _qc(), _result(make_seq), ["a.fasta"],
+        phylo_ran=True, codon_ran=True,
+    )
+    assert "exactly the same" not in md
+    assert "does **not** rest on the same" in md
+    assert "every aligned column was retained" in md
+
+    # 2b. trimAl back-translated, but from fewer rows than the protein tree
+    #     was trimmed on: its columns are not confirmed to be the same.
+    cfg = _base_cfg(tmp_path)
+    cfg["phylo"] = {**base, "trimal": {"enabled": True}}
+    cfg["_codon_runtime"] = {
+        "method": "trimAl -backtrans -automated1 on 9 of 10 rows — columns "
+                  "were chosen without the rows that have no located CDS, "
+                  "so they are NOT guaranteed to be the protein tree's",
+        "columns_match": False,
+    }
+    md = render_summary(
+        cfg, _qc(), _result(make_seq), ["a.fasta"],
+        phylo_ran=True, codon_ran=True,
+    )
+    assert "exactly the same" not in md
+    assert "could **not** be confirmed" in md
+
+    # 3. Trimming off: nothing was trimmed, and no trimAl claim is made.
+    cfg = _base_cfg(tmp_path)
+    cfg["phylo"] = {**base, "trimal": {"enabled": False}}
+    cfg["_codon_runtime"] = {
+        "method": "python back-translation (trimming off, so every "
+                  "column is kept in both trees and the columns still "
+                  "match)",
+    }
+    md = render_summary(
+        cfg, _qc(), _result(make_seq), ["a.fasta"],
+        phylo_ran=True, codon_ran=True,
+    )
+    assert "no trimming was applied" in md
+    assert "trimal -backtrans" not in md
+
+
+def test_codon_prose_never_claims_shared_columns_without_a_recorded_method(
+    make_seq, tmp_path,
+):
+    """A missing `_codon_runtime` must not fall back to the strong claim.
+
+    Guards the failure direction that matters: if the driver ever stops
+    recording its method, the summary should understate the comparison, never
+    assert one that may not have happened.
+    """
+    cfg = _base_cfg(tmp_path)
+    cfg["phylo"] = {
+        "tool": "auto",
+        "codon_tree": {"enabled": True},
+        "trimal": {"enabled": True},
+    }
+    md = render_summary(
+        cfg, _qc(), _result(make_seq), ["a.fasta"],
+        phylo_ran=True, codon_ran=True,
+    )
+    assert "exactly the same" not in md
+    assert "trimal -backtrans" not in md
+
+
+def test_no_codon_prose_when_the_codon_tree_did_not_run(make_seq, tmp_path):
+    """Enabled-but-skipped must not produce a Methods claim: the step is
+    soft-failing, and a summary asserting a tree that does not exist is a
+    scientific-integrity problem, not a cosmetic one."""
+    cfg = _base_cfg(tmp_path)
+    cfg["phylo"] = {"tool": "auto", "codon_tree": {"enabled": True}}
+    md = render_summary(
+        cfg, _qc(), _result(make_seq), ["a.fasta"],
+        phylo_ran=True, codon_ran=False,
+    )
+    assert "codon-aware nucleotide tree" not in md
+    assert "Codon NT tree" not in md
+
+
+def test_summary_never_leaks_internal_output_codes(make_seq, tmp_path):
+    """The 2A-2M codes are internal and must never reach user-facing text.
+    Peptide names like 2A/2B/2C come from the user's own config, so only the
+    bare codes in repseq's own prose are checked."""
+    import re
+
+    cfg = _base_cfg(tmp_path)
+    cfg["phylo"] = {
+        "tool": "auto",
+        "codon_tree": {"enabled": True},
+        "trimal": {"enabled": True},
+    }
+    md = render_summary(
+        cfg, _qc(), _result(make_seq), ["a.fasta"],
+        phylo_ran=True, per_protein_ran=True, per_segment_ran=True,
+        codon_ran=True, pre_cluster_ran=True,
+    )
+    leaked = re.findall(r"(?<![\w/-])2[A-M](?![\w-])", md)
+    assert not leaked, f"internal output codes leaked into _summary.md: {leaked}"
+
+
+# ---------------------------------------------------------------------------
 # Per-group threshold-search paragraph (v0.80.0)
 # ---------------------------------------------------------------------------
 

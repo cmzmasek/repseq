@@ -120,3 +120,67 @@ def run_mafft(
         f"[phylo] MAFFT finished ({time.time() - t0:.1f}s)",
         file=sys.stderr,
     )
+
+
+def run_mafft_add_fragments(
+    backbone_msa: Path,
+    fragments_fasta: Path,
+    output_fasta: Path,
+    cfg: dict[str, Any],
+    *,
+    keeplength: bool = True,
+) -> None:
+    """Fit short fragments onto an EXISTING alignment, leaving it unchanged.
+
+    ``mafft --addfragments FRAGS --keeplength BACKBONE`` aligns each
+    fragment against the finished backbone alignment instead of
+    re-aligning everything together. Two properties matter here, and both
+    are the reason the partial-record path uses this instead of one joint
+    MAFFT run (see ``overrides.partial_records``):
+
+    * the backbone rows come out byte-identical, so a tree built before
+      and after adding a fragment differs only by the new leaves — a
+      topology change is attributable, not an artifact of the alignment
+      shifting underneath;
+    * ``--keeplength`` forbids new columns, so the alignment width (and
+      with it any column-indexed downstream product) is preserved.
+
+    The cost of ``--keeplength`` is that an insertion carried by a
+    fragment and absent from every backbone sequence is **dropped** from
+    that fragment's row. For a genuine fragment of the same gene that is
+    rare; the caller reports the column count either way so a surprise is
+    visible rather than silent.
+
+    Raises :class:`MafftError` on a non-zero exit.
+    """
+    mafft = _check_mafft()
+    threads = cfg.get("threads", 4)
+
+    cmd = [mafft, "--addfragments", str(fragments_fasta)]
+    if keeplength:
+        cmd.append("--keeplength")
+    cmd.extend(["--thread", str(threads)])
+    cmd.append(str(backbone_msa))
+
+    print(
+        f"[phylo] fitting fragments onto the fixed backbone alignment "
+        f"(mafft --addfragments"
+        f"{' --keeplength' if keeplength else ''})",
+        file=sys.stderr,
+    )
+    t0 = time.time()
+    output_fasta.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        run_streaming(
+            cmd,
+            stdout_file=output_fasta,
+            stream_prefix="[mafft] ",
+            stream_stderr=bool(cfg.get("verbose", False)),
+        )
+    except StreamedProcessError as e:
+        raise MafftError(f"mafft --addfragments failed:\n{e.stderr}") from e
+
+    print(
+        f"[phylo] fragments fitted ({time.time() - t0:.1f}s)",
+        file=sys.stderr,
+    )

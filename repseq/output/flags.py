@@ -79,6 +79,18 @@ def _short_tree(tree: str, prefix: str) -> str:
     return name or "genome"
 
 
+def is_marker_tree(tree: str, prefix: str) -> bool:
+    """Is this monophyly ``tree`` relpath a per-marker (or per-segment) tree?
+
+    The whole-genome tree is the reference the marker trees are compared
+    with. The codon tree is the SAME gene as the genome tree read at
+    nucleotide level, so a taxon that breaks only there (saturated third
+    positions, typically) is not evidence of reassortment and must not be
+    counted as a marker break.
+    """
+    return tree not in (f"{prefix}_tree.xml", f"{prefix}_codon_tree.xml")
+
+
 def _monophyly_flags(out_dir: Path, prefix: str) -> list[Flag]:
     rows = _read_tsv(out_dir / f"{prefix}_monophyly.tsv")
     if not rows:
@@ -91,7 +103,9 @@ def _monophyly_flags(out_dir: Path, prefix: str) -> list[Flag]:
     out: list[Flag] = []
     for (rank, taxon), trees in sorted(by_taxon.items()):
         genome = trees.get(genome_file)
-        markers = {t: rr for t, rr in trees.items() if t != genome_file}
+        markers = {
+            t: rr for t, rr in trees.items() if is_marker_tree(t, prefix)
+        }
 
         if genome is not None and genome["status"] == "polyphyletic":
             out.append(Flag(

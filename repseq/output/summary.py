@@ -318,6 +318,7 @@ def build_provenance_header(cfg: dict, result: RunResult, segmented: bool) -> st
 def _render_at_a_glance(
     cfg: dict, qc_report: QCReport, result: RunResult,
     phylo_ran: bool, per_protein_ran: bool, per_segment_ran: bool,
+    codon_ran: bool = False,
 ) -> str:
     """A compact, run-specific "what was done" table at the top of the
     summary, so a reader unfamiliar with repseq sees the key decisions
@@ -430,6 +431,16 @@ def _render_at_a_glance(
         rows.append((
             "Per-segment NT trees",
             "one nucleotide tree per segment (see `{prefix}_per_segment/`)",
+        ))
+    if codon_ran:
+        rows.append((
+            "Codon NT tree",
+            "nucleotide tree back-translated from the protein alignment, "
+            "partitioned by codon position "
+            "(see `{prefix}_codon_tree.xml`)"
+            if _codon_partition_used(cfg) == "codon_position"
+            else "nucleotide tree back-translated from the protein alignment "
+                 "(see `{prefix}_codon_tree.xml`)",
         ))
 
     tr_cfg = (cfg.get("phylo", {}) or {}).get("taxonomy_review", {}) or {}
@@ -626,6 +637,61 @@ def _render_qc(qc_report: QCReport, cfg: dict) -> str:
             f"resolution, QC, or clustering. The dropped records are listed "
             f"in `{{prefix}}_excluded.tsv`."
         )
+    # Partial-gene records (overrides.partial_records). Reported whenever ids
+    # were LISTED, even if none was placed: a reader must be able to tell a
+    # run that relaxed gating from one that did not, and the relaxation
+    # itself is a methods-relevant decision whether or not it bore fruit.
+    partial_rt = cfg.get("_partial_runtime") or {}
+    listed_partial = list(partial_rt.get("listed") or [])
+    if listed_partial:
+        matched_partial = list(partial_rt.get("matched_ids") or [])
+        # Count LISTED records (a segmented leaf is an isolate; the listed
+        # record is one of its segments).
+        placed = sorted({
+            rid
+            for info in (partial_rt.get("trees") or {}).values()
+            for rid in (info.get("record_ids")
+                        or info.get("fragment_ids") or [])
+        })
+        cov = partial_rt.get("min_coverage", 0.15)
+        arch = partial_rt.get("allow_partial_architecture", True)
+        floor = partial_rt.get("min_peptides_hit", 1)
+        extra_lines.append(
+            f"**{_fmt_int(len(listed_partial))}** record(s) were declared as "
+            f"partial-gene records (`overrides.partial_records`), of which "
+            f"**{_fmt_int(len(matched_partial))}** were present in the input "
+            f"and **{_fmt_int(len(placed))}** were placed in at least one "
+            f"tree. For these records only, the HMM coverage requirement was "
+            f"relaxed from `hmm.relative_length_cutoff` to **{cov:g}** of the "
+            f"profile" + (
+                ", a multidomain architecture was accepted when only part of "
+                "it was present (N-to-C order still enforced on the domains "
+                "found)" if arch else ""
+            ) + (
+                f", and the polyprotein parent-CDS floor was set to "
+                f"**{floor}** satisfied peptide(s)" if floor else ""
+            ) + ". The score requirement (gathering cutoff, else "
+            "`hmm.default_evalue`) was applied unchanged, so only shortness "
+            "was forgiven; the length filter, the annotation-keyword filter "
+            "and both marker-quality checks were waived for them, as a "
+            "partial record fails these by construction. Every other record "
+            "was gated exactly as in a run without the block (the listed "
+            "records did join the pool that was clustered). " + (
+                # Only claim the fitting where it happened: with no tree, or
+                # with no fragment among a tree's leaves, nothing was fitted.
+                "In the trees that hold them, such records were aligned by "
+                "fitting them onto the alignment of the full-length "
+                "sequences with `mafft --addfragments --keeplength`, leaving "
+                "those rows and the column count unchanged; tree inference "
+                "was unconstrained. Their leaves carry a `[partial] ` name "
+                "prefix and a `repseq:partial_match` property, and they are "
+                "excluded from the per-column conservation and monophyly "
+                "summaries, where a mostly-gap row or a leaf present in only "
+                "one tree would be misleading. "
+                if placed else
+                "None was fitted onto a tree alignment in this run. "
+            ) + "Per-record outcomes are in `{prefix}_partial_records.tsv`."
+        )
     lookup_fails = (
         (cfg.get("_lookup_failures_runtime") or {}).get("failures")
     ) or []
@@ -648,8 +714,9 @@ def _render_qc(qc_report: QCReport, cfg: dict) -> str:
         if parts:
             extra_lines.append(
                 "**Incomplete database retrieval:** despite repeated "
-                "attempts, the following lookups failed for a network "
-                f"reason on this run: {'; and '.join(parts)}. The affected "
+                "attempts, the following lookups failed on this run (a "
+                "network problem, or the database did not return the "
+                f"record asked for): {'; and '.join(parts)}. The affected "
                 "records were processed without that information, so the "
                 "selection may differ from that of a complete run; they are "
                 "listed in `{prefix}_lookup_failures.tsv`. A re-run fetches "
@@ -816,10 +883,11 @@ def _render_qc(qc_report: QCReport, cfg: dict) -> str:
             no_proteins_note += (
                 f" A further **{_fmt_int(n_not_retrieved)}** could not be "
                 f"tested because their GenBank record could not be "
-                f"retrieved on this run (`record_not_retrieved`, a network "
-                f"failure — see `{{prefix}}_lookup_failures.tsv`); this says "
-                f"nothing about the records themselves, and a re-run "
-                f"fetches them again."
+                f"retrieved on this run (`record_not_retrieved`: a network "
+                f"failure, or NCBI did not return the record — see "
+                f"`{{prefix}}_lookup_failures.tsv`); this says nothing "
+                f"about the records' annotation, and a re-run asks for "
+                f"them again."
             )
         extra_lines.append(
             f"**{_fmt_int(qc_report.removed_hmm_failed)}** {unit} were "
@@ -967,9 +1035,26 @@ def _render_qc(qc_report: QCReport, cfg: dict) -> str:
             )
             extra_lines.append(sentence)
 
-    if qc_report.protected:
-        n_ids = len({p["id"] for p in qc_report.protected})
-        stages = sorted({p["stage"] for p in qc_report.protected})
+    # Credit the setting that actually kept each record: a listed partial
+    # record is waived WITHOUT protect_qc, and the partial-records paragraph
+    # covers it, so it must not be attributed to the force-keep list here.
+    _forced = [p for p in qc_report.protected
+               if p.get("via", "protect_qc") == "protect_qc"]
+    _waived = [p for p in qc_report.protected
+               if p.get("via", "protect_qc") != "protect_qc"]
+    if _waived:
+        n_ids = len({p["id"] for p in _waived})
+        stages = sorted({p["stage"] for p in _waived})
+        extra_lines.append(
+            f"**{_fmt_int(n_ids)}** listed partial-gene record(s) "
+            f"(`overrides.partial_records`) were **kept despite failing** "
+            f"the {', '.join(f'`{s}`' for s in stages)} check(s), which "
+            f"listing a partial record waives; see "
+            f"`{{prefix}}_overrides.tsv` (`kept_by` = `partial_records`)."
+        )
+    if _forced:
+        n_ids = len({p["id"] for p in _forced})
+        stages = sorted({p["stage"] for p in _forced})
         extra_lines.append(
             f"**{_fmt_int(n_ids)}** sequence(s) of special importance were "
             f"**kept despite failing QC** via the force-keep override list "
@@ -981,6 +1066,18 @@ def _render_qc(qc_report: QCReport, cfg: dict) -> str:
 
     extra_block = ("\n\n" + " ".join(extra_lines)) if extra_lines else ""
     return f"## Quality control\n\n{basic}{extra_block}\n"
+
+
+def _codon_partition_used(cfg: dict) -> str:
+    """The codon-tree partition that actually ran (``codon_position`` /
+    ``none``): the driver's record when there is one, else the config."""
+    ran = (cfg.get("_codon_runtime") or {}).get("partition")
+    if ran:
+        return str(ran)
+    return str(
+        ((cfg.get("phylo", {}) or {}).get("codon_tree") or {})
+        .get("partition", "codon_position")
+    )
 
 
 def _complete_isolates_removed(
@@ -1602,9 +1699,11 @@ def _read_iqtree_model_file(cfg: dict) -> dict[str, str]:
 def _render_phylo(cfg: dict, result: RunResult, phylo_ran: bool,
                   versions: dict, per_protein_ran: bool = False,
                   per_segment_ran: bool = False,
+                  codon_ran: bool = False,
                   pre_cluster_ran: bool = False) -> str:
     if (not phylo_ran and not per_protein_ran
-            and not per_segment_ran and not pre_cluster_ran):
+            and not per_segment_ran and not codon_ran
+            and not pre_cluster_ran):
         return ""
     n_reps = len(result.representatives)
     alphabet = cfg.get("clustering", {}).get("alphabet_for_clustering", "protein")
@@ -1906,7 +2005,112 @@ def _render_phylo(cfg: dict, result: RunResult, phylo_ran: bool,
             f"themselves. Each segment needed at least "
             f"**{max(3, int((phylo_cfg.get('per_protein', {}) or {}).get('min_taxa', 3) or 3))}** "
             f"carriers to be built. Same MAFFT / tree-builder / rooting / "
-            f"LCA / colour palette as 2E and 2F.\n"
+            f"LCA / colour palette as the whole-genome and per-marker "
+            f"trees.\n"
+        )
+    if codon_ran:
+        ct_cfg = (phylo_cfg.get("codon_tree", {}) or {})
+        # What RAN: FastTree cannot take a partition, so a pinned
+        # `phylo.tool: fasttree` drops it whatever the config asked for.
+        part_mode = _codon_partition_used(cfg)
+        part_asked = str(ct_cfg.get("partition", "codon_position"))
+        min_id = float(ct_cfg.get("min_aa_identity", 1.0))
+        trimal_on = bool((phylo_cfg.get("trimal", {}) or {}).get("enabled"))
+        if part_mode == "codon_position":
+            part_sentence = (
+                "The alignment was partitioned by **codon position** (three "
+                "charsets, 1st / 2nd / 3rd), with a substitution model fitted "
+                "to each. A third position returning a markedly higher rate "
+                "and a longer subtree than the first two indicates that "
+                "synonymous sites are saturated at this depth, in which case "
+                "the nucleotide tree should be read as a within-species "
+                "instrument only. "
+            )
+        elif part_asked == "codon_position":
+            part_sentence = (
+                "A codon-position partition was configured but **not "
+                "applied**: the tree was built with FastTree "
+                "(`phylo.tool: fasttree`), which fits one model to the whole "
+                "alignment. "
+            )
+        else:
+            part_sentence = (
+                "A single substitution model was fitted across all codon "
+                "positions (`phylo.codon_tree.partition: none`). "
+            )
+        # Report the path that ACTUALLY ran, never the configured intent.
+        # `phylo.trimal.enabled` says trimming was asked for; it does not say
+        # trimAl was reachable. When it was not, the Python fallback keeps
+        # every column, so the two trees do NOT share columns — and claiming
+        # the controlled comparison anyway would put a false statement in a
+        # Methods section. `_codon_runtime` is set by the codon driver.
+        codon_method = str(
+            ((cfg.get("_codon_runtime", {}) or {}).get("method") or "")
+        )
+        # Match the tool AND the flag, not bare "trimal": the fallback's own
+        # text names trimAl ("... after trimAl could not be used").
+        trimal_backtrans_ran = "trimal -backtrans" in codon_method.lower()
+        # ...and whether the driver CONFIRMED the columns are the protein
+        # tree's. trimAl chooses columns from the rows it is given, so when
+        # a representative had no locatable CDS it chose them from fewer
+        # rows than the protein tree's alignment had.
+        columns_confirmed = (
+            (cfg.get("_codon_runtime", {}) or {}).get("columns_match")
+        )
+        if trimal_backtrans_ran and columns_confirmed is False:
+            column_sentence = (
+                "trimAl was applied to the protein alignment and its columns "
+                "carried through to the codons (`trimal -backtrans`), but "
+                "the columns could **not** be confirmed to be those of the "
+                "trimmed amino-acid tree (they are chosen from the rows "
+                "supplied, and representatives without a located coding "
+                "sequence were not among them); the two trees should be "
+                "compared with that in mind"
+            )
+        elif trimal_backtrans_ran:
+            column_sentence = (
+                "trimAl was applied to the protein alignment and the same "
+                "columns carried through to the codons (`trimal -backtrans`), "
+                "so the nucleotide and amino-acid trees rest on exactly the "
+                "same alignment columns"
+            )
+        elif trimal_on:
+            column_sentence = (
+                "trimming was configured, but trimAl could not be used for "
+                "the back-translation, so the codons were back-translated "
+                "directly and every aligned column was retained; the "
+                "nucleotide tree therefore does **not** rest on the same "
+                "columns as the trimmed amino-acid tree, and the two should "
+                "be compared with that in mind"
+            )
+        else:
+            column_sentence = (
+                "no trimming was applied, so every aligned column was "
+                "retained"
+            )
+        paragraphs.append(
+            f"A **codon-aware nucleotide tree** of the representatives was "
+            f"also built (`{{prefix}}_codon_tree.xml`). Rather than aligning "
+            f"the genomes as nucleotides — which would place gaps out of "
+            f"reading frame and draw in the untranslated regions, whose "
+            f"history differs from the coding sequence — the amino-acid "
+            f"alignment above was **back-translated**, one codon per aligned "
+            f"residue. The nucleotide tree therefore rests on the protein "
+            f"alignment rather than on a second, independent one, which is "
+            f"what makes disagreement between the two trees interpretable "
+            f"rather than an artefact of two separate alignments. "
+            f"{part_sentence}"
+            f"Here {column_sentence}.\n"
+            f"\nEach representative's coding sequence was located on its own "
+            f"genome by translating in each reading frame and matching the "
+            f"deposited GenBank translation back onto it, requiring "
+            f"**{min_id:.0%}** amino-acid identity over all unambiguous "
+            f"positions; GenBank records store the translation but not the "
+            f"CDS coordinates. Every representative's outcome — frame, "
+            f"coordinates, identity and ambiguous-codon count — is listed in "
+            f"`{{prefix}}_codon_backtranslation.tsv`, and any record that no "
+            f"reading frame explained was reported there and excluded from "
+            f"the tree rather than adjusted.\n"
         )
     coloring_cfg = (phylo_cfg.get("coloring", {}) or {})
     if coloring_cfg.get("enabled", True):
@@ -1981,7 +2185,8 @@ def _render_phylo(cfg: dict, result: RunResult, phylo_ran: bool,
             "modified by this step.\n"
         )
     cons_cfg = (phylo_cfg.get("conservation", {}) or {})
-    msa_ran = phylo_ran or per_protein_ran or per_segment_ran or pre_cluster_ran
+    msa_ran = (phylo_ran or per_protein_ran or per_segment_ran
+               or codon_ran or pre_cluster_ran)
     if msa_ran and cons_cfg.get("enabled", True):
         paragraphs.append(
             "**MSA conservation scoring.** Every alignment written this "
@@ -2369,19 +2574,21 @@ def render_summary(
     phylo_ran: bool = False,
     per_protein_ran: bool = False,
     per_segment_ran: bool = False,
+    codon_ran: bool = False,
     pre_cluster_ran: bool = False,
     command: str = "",
 ) -> str:
     """Build the full Markdown summary as a single string."""
     versions = detect_tool_versions()
     any_phylo = (
-        phylo_ran or per_protein_ran or per_segment_ran or pre_cluster_ran
+        phylo_ran or per_protein_ran or per_segment_ran or codon_ran
+        or pre_cluster_ran
     )
     sections = [
         _render_header(cfg, command, result.mode),
         _render_at_a_glance(
             cfg, qc_report, result,
-            phylo_ran, per_protein_ran, per_segment_ran,
+            phylo_ran, per_protein_ran, per_segment_ran, codon_ran,
         ),
         _render_input(qc_report, input_paths),
         _render_qc(qc_report, cfg),
@@ -2390,6 +2597,7 @@ def render_summary(
         _render_phylo(
             cfg, result, phylo_ran, versions,
             per_protein_ran, per_segment_ran,
+            codon_ran=codon_ran,
             pre_cluster_ran=pre_cluster_ran,
         ),
         _render_polyprotein(cfg, per_protein_ran=per_protein_ran),
@@ -2411,6 +2619,7 @@ def write_summary(
     phylo_ran: bool = False,
     per_protein_ran: bool = False,
     per_segment_ran: bool = False,
+    codon_ran: bool = False,
     pre_cluster_ran: bool = False,
     command: str = "",
 ) -> Path:
@@ -2429,6 +2638,7 @@ def write_summary(
         phylo_ran=phylo_ran,
         per_protein_ran=per_protein_ran,
         per_segment_ran=per_segment_ran,
+        codon_ran=codon_ran,
         pre_cluster_ran=pre_cluster_ran,
         command=command,
     )

@@ -213,6 +213,30 @@ def parse_hmm_token(token: str) -> list[str]:
     return parts
 
 
+def partial_token_subset(
+    token_hmms: list[str], by_target: dict[str, list[dict]],
+) -> list[str]:
+    """The part of a multidomain token a partial-gene record is asked for.
+
+    Each NAMED OCCURRENCE is kept only while there is a passing hit left to
+    fill it, so absence is forgiven per occurrence, not per name: a token
+    naming one profile twice (``Rhv--Rhv``) asks a fragment with a single
+    ``Rhv`` hit for one ``Rhv``, where a per-name filter would still ask for
+    two and reject it. The order of the occurrences kept is unchanged, so
+    the caller's N→C walk still rejects a scrambled match.
+
+    The ONE definition of the rule: ``cds_satisfies_token`` and the two
+    polyprotein-slicer mirrors all call it.
+    """
+    left = {name: len(hl) for name, hl in by_target.items()}
+    kept: list[str] = []
+    for name in token_hmms:
+        if left.get(name, 0) > 0:
+            left[name] -= 1
+            kept.append(name)
+    return kept
+
+
 def cds_satisfies_token(
     hits: list[dict],
     token_hmms: list[str],
@@ -247,6 +271,15 @@ def cds_satisfies_token(
     hit that still satisfies the order constraint via a greedy left-to-
     right walk; the walk only fails if no consistent assignment exists.
     Extra hits to HMMs not named in the token are ignored.
+
+    **Partial architecture.** When every passing hit carries
+    ``partial_ok`` — set by the HMM-QC step on records listed under
+    ``overrides.partial_records`` — a token is satisfied by a SUBSET of
+    its named HMMs (at least one), because a partial-gene record spans
+    only part of the architecture. The ordering and forward-progression
+    rules above still apply to the domains that ARE present, so a
+    scrambled or self-contained match is still rejected; only absence is
+    forgiven. For every other record the behaviour is unchanged.
     """
     if not token_hmms:
         return None
@@ -256,10 +289,23 @@ def cds_satisfies_token(
         if not h.get("passing"):
             continue
         by_target.setdefault(h["target"], []).append(h)
-    # Every named HMM must have at least one passing hit.
-    for name in token_hmms:
-        if name not in by_target:
+    # A listed partial record may satisfy a token with a subset of its
+    # named HMMs. Require every passing hit to be flagged so the relaxation
+    # can only ever apply to a record the user named.
+    partial_ok = bool(by_target) and all(
+        h.get("partial_ok")
+        for hl in by_target.values() for h in hl
+    )
+    if partial_ok:
+        present = partial_token_subset(token_hmms, by_target)
+        if not present:
             return None
+        token_hmms = present
+    else:
+        # Every named HMM must have at least one passing hit.
+        for name in token_hmms:
+            if name not in by_target:
+                return None
     if len(token_hmms) == 1:
         # Single-HMM token: pick the best hit and return its E-value.
         # overlap_tolerance is irrelevant — there are no neighbours to overlap.

@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import logging
 import math
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -247,21 +248,31 @@ def score_rows(rows: list[str]) -> Optional[dict]:
     }
 
 
-def _read_msa_rows(path: Path) -> list[str]:
-    """Read an aligned FASTA into a list of (upper-case-preserving) rows."""
+def _read_msa_rows(
+    path: Path, *, exclude_ids: Optional[set[str]] = None,
+) -> list[str]:
+    """Read an aligned FASTA into a list of (upper-case-preserving) rows.
+
+    ``exclude_ids`` drops rows whose primary header token (the short id) is
+    listed — used to leave partial-gene records out of the scoring; see
+    :func:`write_msa_conservation_report`.
+    """
     rows: list[str] = []
     buf: list[str] = []
     started = False
+    keep = True
     with open(path) as fh:
         for line in fh:
             if line.startswith(">"):
-                if started:
+                if started and keep:
                     rows.append("".join(buf))
                 buf = []
                 started = True
+                token = line[1:].strip().split(None, 1)[0] if line[1:].strip() else ""
+                keep = not (exclude_ids and token in exclude_ids)
             elif started:
                 buf.append(line.strip())
-    if started:
+    if started and keep:
         rows.append("".join(buf))
     return rows
 
@@ -316,6 +327,10 @@ def _classify(rel: Path, prefix: str) -> tuple[str, str, bool]:
 
     # Top-level: "{prefix}_msa" or "{prefix}_msa_{family}".
     base = f"{prefix}_msa"
+    if stem == f"{prefix}_codon_msa":
+        # 2M: the back-translated codon alignment — its own role, so it is
+        # not listed as a second "genome" alignment.
+        return "codon", "", is_untrimmed
     if stem == base:
         return "genome", "", is_untrimmed
     if stem.startswith(base + "_"):
@@ -358,7 +373,14 @@ def write_msa_conservation_report(
         if not cons_cfg.get("enabled", True):
             return None
 
-    msa_paths = sorted(out_dir.rglob("*_msa*.fasta"))
+    msa_paths = [
+        p for p in sorted(out_dir.rglob("*_msa*.fasta"))
+        # {prefix}_msa_backbone.fasta is the pre-fit copy kept when partial
+        # records were fitted on — the same columns as the scored alignment,
+        # minus the fragment rows. Scoring it too would give every such tree
+        # two near-identical rows.
+        if not p.stem.endswith("_msa_backbone")
+    ]
     if not msa_paths:
         return None
     present = {p.relative_to(out_dir) for p in msa_paths}
@@ -366,9 +388,14 @@ def write_msa_conservation_report(
     # Stable role ordering: whole-genome tree first, then its partition
     # families, then the per-protein / extra / peptide / segment trees.
     role_order = {
-        "genome": 0, "partition_family": 1, "marker": 2,
+        "genome": 0, "codon": 0.5, "partition_family": 1, "marker": 2,
         "extra_protein": 3, "peptide": 4, "segment_nt": 5,
     }
+    frag_rows = (
+        ((cfg or {}).get("_partial_runtime") or {}).get("msa_fragment_rows")
+        or {}
+    )
+    n_rows_dropped = 0
     rows_out: list[tuple] = []
     for path in msa_paths:
         rel = path.relative_to(out_dir)
@@ -381,8 +408,26 @@ def write_msa_conservation_report(
         # `_untrimmed_sibling`). With trimAl off (the default) there is
         # no companion, so the tree-input alignment is correctly FALSE.
         trimmed = (not is_untrimmed) and (_untrimmed_sibling(rel) in present)
+        if role == "codon":
+            # No `_untrimmed` companion is written for the codon alignment:
+            # it is trimmed (or not) at the protein level, and the driver
+            # records which happened.
+            method = str(
+                ((cfg or {}).get("_codon_runtime") or {}).get("method") or ""
+            )
+            trimmed = "trimal -backtrans" in method.lower()
         try:
-            seqs = _read_msa_rows(path)
+            # Partial-gene records (overrides.partial_records) are left
+            # out: a row that is mostly gaps drags every column it does not
+            # cover towards "variable", so a tree would look less conserved
+            # purely because a fragment was added. With --keeplength the
+            # columns are unchanged, so dropping these rows reproduces the
+            # scores of a run that never listed them.
+            # Keyed on the resolved absolute path — see fit_fragments_onto.
+            drop = (set(frag_rows.get(str(path.resolve()), ()))
+                    if frag_rows else set())
+            seqs = _read_msa_rows(path, exclude_ids=drop or None)
+            n_rows_dropped += len(drop)
             metrics = score_rows(seqs)
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning("conservation: could not score %s: %s", rel, exc)
@@ -403,6 +448,13 @@ def write_msa_conservation_report(
             _fmt(metrics["mean_conservation_core"]),
         ))
 
+    if n_rows_dropped:
+        print(
+            f"[phylo] conservation: left out {n_rows_dropped} partial-gene "
+            f"row(s) — a mostly-gap row would make every column it does not "
+            f"cover look variable",
+            file=sys.stderr,
+        )
     if not rows_out:
         return None
     rows_out.sort(key=lambda r: r[0])

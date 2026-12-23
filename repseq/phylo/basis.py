@@ -50,6 +50,7 @@ ROLES = (
     "extra_protein",
     "peptide",
     "pre_cluster",
+    "codon",
 )
 
 
@@ -166,6 +167,21 @@ def describe_tree_basis(
             f"This tree is based on {what}; {leaf_phrase}. Accessory "
             f"proteins do not drive clustering or the whole-genome tree."
         )
+
+    elif role == "codon":
+        # 2M. Worth spelling out in the description, because a reader seeing a
+        # nucleotide tree next to a protein tree will otherwise assume the
+        # nucleotides were aligned independently — the one thing this tree
+        # does NOT do.
+        substrate = "codon_alignment"
+        what = _with_markers(
+            "the marker protein's coding sequence as a CODON alignment, "
+            "back-translated from the protein alignment rather than aligned "
+            "as nucleotides, so the columns correspond residue for residue"
+        )
+        if architecture:
+            what += f"; {architecture}"
+        sentence = f"This tree is based on {what}; {leaf_phrase}."
 
     elif role == "peptide":
         substrate = "peptide"

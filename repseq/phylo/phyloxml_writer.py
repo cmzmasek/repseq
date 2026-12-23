@@ -343,6 +343,7 @@ def _serialise_leaf(
     shown_protein_ids: Optional[set[str]] = None,
     domain_architecture: bool = False,
     representative_ids: Optional[set[str]] = None,
+    partial_ids: Optional[set[str]] = None,
 ) -> None:
     """Emit one terminal ``<clade>`` with rich annotation.
 
@@ -522,6 +523,24 @@ def _serialise_leaf(
         )
         prop.text = "true" if seq.id in representative_ids else "false"
 
+    # Partial-gene flag (overrides.partial_records). Unlike
+    # is_representative above this is emitted ONLY on the partial leaves:
+    # "was this leaf placed from a fragment?" is a meaningful question only
+    # where the answer is yes, and emitting it on every leaf would change
+    # every existing tree's phyloXML. Callers with no partial records pass
+    # partial_ids=None, so their output stays byte-identical.
+    if partial_ids and seq.id in partial_ids:
+        prop = ET.SubElement(
+            clade,
+            "property",
+            {
+                "ref": "repseq:partial_match",
+                "datatype": "xsd:boolean",
+                "applies_to": "clade",
+            },
+        )
+        prop.text = "true"
+
     # Taxonomy-driven leaf colour (Archaeopteryx node-styling property).
     # Always emitted when colouring is active — color_for returns the
     # missing-colour grey for leaves whose rank doesn't resolve. Uses
@@ -549,6 +568,7 @@ def _serialise_internal(
     leaf_protein_ids: Optional[dict[str, set[str]]] = None,
     domain_architecture: bool = False,
     representative_ids: Optional[set[str]] = None,
+    partial_ids: Optional[set[str]] = None,
 ) -> None:
     """Emit one internal ``<clade>`` and recurse into children."""
     clade = ET.SubElement(parent, "clade")
@@ -602,6 +622,7 @@ def _serialise_internal(
                 ),
                 domain_architecture=domain_architecture,
                 representative_ids=representative_ids,
+                partial_ids=partial_ids,
             )
         else:
             _serialise_internal(
@@ -614,6 +635,7 @@ def _serialise_internal(
                 leaf_protein_ids=leaf_protein_ids,
                 domain_architecture=domain_architecture,
                 representative_ids=representative_ids,
+                partial_ids=partial_ids,
             )
 
 
@@ -779,6 +801,7 @@ def write_phyloxml(
     trim_note: Optional[str] = None,
     label_prefix_by_id: Optional[dict[str, str]] = None,
     representative_ids: Optional[set[str]] = None,
+    partial_ids: Optional[set[str]] = None,
     basis_role: Optional[str] = None,
     basis_family: Optional[str] = None,
     basis_segment: Optional[str] = None,
@@ -945,6 +968,7 @@ def write_phyloxml(
         leaf_protein_ids=leaf_protein_ids,
         domain_architecture=domain_architecture,
         representative_ids=representative_ids,
+        partial_ids=partial_ids,
     )
 
     # Phylogeny-level basis properties (repseq: namespace). Per the

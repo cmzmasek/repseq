@@ -463,3 +463,53 @@ def test_build_partitioned_honours_marker_length_bounds(tmp_path):
     s_msa = read_msa(tmp_path / "test_msa_S_Bunya_nucleocap.fasta")
     # Width = longest in-range body (202 aa); the 300 aa fusion never entered.
     assert {len(v) for v in s_msa.values()} == {202}
+
+
+# ---------------------------------------------------------------------------
+# Partial-gene records in the supermatrix
+# ---------------------------------------------------------------------------
+
+def _stub_add_fragments(backbone_msa, fragments_fasta, output_fasta, cfg, *,
+                        keeplength=True):
+    """Stand-in for `mafft --addfragments --keeplength`: the backbone rows
+    unchanged, then each fragment padded / cut to the backbone's width."""
+    backbone = read_msa(backbone_msa)
+    width = len(next(iter(backbone.values())))
+    with open(output_fasta, "w") as fh:
+        for sid, row in backbone.items():
+            fh.write(f">{sid}\n{row}\n")
+        for sid, row in read_msa(fragments_fasta).items():
+            fh.write(f">{sid}\n{row[:width].ljust(width, '-')}\n")
+
+
+def test_supermatrix_registers_its_fragment_rows_for_the_conservation_sweep(tmp_path):
+    """Each family alignment registers its fitted fragment rows, and the
+    conservation sweep drops them. The supermatrix is written separately,
+    by joining the families, so it must register its own rows — otherwise
+    the genome alignment alone is scored WITH the mostly-gap fragment rows."""
+    from repseq.phylo.conservation import write_msa_conservation_report
+
+    reps = _three_reps()
+    frag = _concat_rep("frag", {"S": _S_prot(60), "M": _M_prot(90)})
+    frag.concat_segments[0].partial_record = True
+    reps.append(frag)
+    cfg = _cfg(_TWO_FAMILIES)
+
+    with patch("repseq.phylo.partition.run_mafft", side_effect=_stub_mafft), \
+         patch("repseq.phylo.partition.run_iqtree", side_effect=_stub_iqtree), \
+         patch("repseq.phylo.pipeline.run_mafft_add_fragments",
+               side_effect=_stub_add_fragments):
+        files = build_partitioned_phylogeny(reps, cfg, tmp_path, "test")
+    assert files is not None
+
+    supermatrix = tmp_path / "test_msa.fasta"
+    assert len(read_msa(supermatrix)) == 4                 # the leaf is there
+    rows = cfg["_partial_runtime"]["msa_fragment_rows"]
+    assert rows[str(supermatrix.resolve())] == ["S0004"]
+
+    report = write_msa_conservation_report(tmp_path, "test", cfg=cfg)
+    lines = [l.split("\t") for l in report.read_text().splitlines()]
+    hdr = lines[0]
+    n_seqs = {l[hdr.index("msa")]: l[hdr.index("n_seqs")] for l in lines[1:]}
+    assert n_seqs["test_msa.fasta"] == "3"                 # ...but not scored
+    assert set(n_seqs.values()) == {"3"}                   # same for every family

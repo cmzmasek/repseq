@@ -25,7 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-from ..hmm.runner import parse_hmm_token
+from ..hmm.runner import parse_hmm_token, partial_token_subset
 from .specs import PeptideSpec, PolyproteinSpec
 
 
@@ -123,9 +123,24 @@ def _satisfying_span_for_token(
             continue
         by_target.setdefault(target, []).append(h)
 
-    for name in token_hmms:
-        if name not in by_target:
+    # Partial architecture, mirroring cds_satisfies_token: on a record
+    # listed under overrides.partial_records (every passing hit carries
+    # `partial_ok`) a token is satisfied by a SUBSET of its named HMMs,
+    # with the order rules still enforced on the ones present. The span
+    # then covers only the domains the fragment actually reaches.
+    partial_ok = bool(by_target) and all(
+        h.get("partial_ok")
+        for hl in by_target.values() for h in hl
+    )
+    if partial_ok:
+        present = partial_token_subset(token_hmms, by_target)
+        if not present:
             return None
+        token_hmms = present
+    else:
+        for name in token_hmms:
+            if name not in by_target:
+                return None
 
     if len(token_hmms) == 1:
         # Single-HMM token: best hit = lowest dom_evalue (tie-broken by
@@ -244,9 +259,23 @@ def _token_worst_evalue(
         if not h.get("passing", True):
             continue
         by_target.setdefault(target, []).append(h)
-    for name in token_hmms:
-        if name not in by_target:
+    # Same partial-architecture rule as _satisfying_span_for_token — the two
+    # MUST stay in lockstep, or a token this helper calls unsatisfiable while
+    # the span helper satisfies it would be scored `inf` and silently lose
+    # every OR-alternative tiebreak in _best_satisfying_alternative.
+    partial_ok = bool(by_target) and all(
+        h.get("partial_ok")
+        for hl in by_target.values() for h in hl
+    )
+    if partial_ok:
+        present = partial_token_subset(token_hmms, by_target)
+        if not present:
             return None
+        token_hmms = present
+    else:
+        for name in token_hmms:
+            if name not in by_target:
+                return None
     if len(token_hmms) == 1:
         # Single-HMM pick: same key as _satisfying_span_for_token so the
         # worst-E and span helpers stay in lockstep on tied dom_evalue
@@ -294,6 +323,7 @@ def identify_parent_cds(
     spec: PolyproteinSpec,
     *,
     overlap_tolerance: int = 0,
+    min_peptides_hit: Optional[int] = None,
 ) -> Optional[dict]:
     """The CDS that best fits the polyprotein declaration.
 
@@ -314,7 +344,14 @@ def identify_parent_cds(
     Returns ``None`` when no CDS clears the threshold or the satisfied
     tokens are out of declared order; the caller emits one
     ``no_parent_cds`` audit row per declared peptide.
+
+    ``min_peptides_hit`` overrides ``spec.min_peptides_hit`` for this call.
+    The caller passes the relaxed floor for a record listed under
+    ``overrides.partial_records``: a fragment of a polyprotein carries only
+    one or two of the declared peptides, so the spec's floor would reject it
+    as the parent CDS before any peptide could be cut from it.
     """
+    floor = spec.min_peptides_hit if min_peptides_hit is None else int(min_peptides_hit)
     best: tuple[Optional[dict], int, int] = (None, 0, 0)
     for prot in proteins or []:
         hits = prot.get("hmm_hits") or []
@@ -330,7 +367,7 @@ def identify_parent_cds(
             if chosen is not None:
                 satisfied_positions.append((pep_idx, chosen[0]))
         satisfied = len(satisfied_positions)
-        if satisfied < spec.min_peptides_hit:
+        if satisfied < floor:
             continue
         # Order check: satisfied peptides (which are already in
         # declared-N→C order — `satisfied_positions` is appended in
@@ -586,6 +623,7 @@ def slice_polyprotein(
     spec: PolyproteinSpec,
     *,
     overlap_tolerance: int = 0,
+    min_peptides_hit: Optional[int] = None,
 ) -> tuple[Optional[dict], list[SlicedPeptide]]:
     """Top-level entry: identify parent CDS, compute cuts, build records.
 
@@ -609,6 +647,7 @@ def slice_polyprotein(
     """
     parent = identify_parent_cds(
         proteins, spec, overlap_tolerance=overlap_tolerance,
+        min_peptides_hit=min_peptides_hit,
     )
     if parent is None:
         return None, [

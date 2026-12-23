@@ -150,6 +150,60 @@ def test_failed_genbank_batch_is_not_cached_as_empty_records(tmp_cache_dir):
     assert stages == {("genbank_record", "A.1"), ("genbank_record", "B.1")}
 
 
+def test_accession_ncbi_left_out_is_not_cached_as_empty_record(tmp_cache_dir):
+    """A batch that succeeds but omits an accession says nothing about
+    that accession. Cached as "no proteins" it was reported as un-annotated
+    on every later run (15 such entries found 2026-12-22, all malformed
+    ids like ``NC_078003.1|Northway``)."""
+    from tests.test_protein_qc import _GB_TWO_CDS
+
+    cache = TaxonomyCache(tmp_cache_dir)
+    ncbi = NCBITaxonomy(cache, email="t@e.com")
+    with patch("requests.get", return_value=_ok(text=_GB_TWO_CDS)):
+        out = ncbi.fetch_proteins_batch(["MW626064.1", "ZZ000001.1"])
+    assert len(out["MW626064.1"]) == 2
+    assert cache.get("ncbi_proteins", "MW626064.1") is not None
+    assert http.failure_for(http.STAGE_RECORD, "MW626064.1") is None
+    # The one NCBI did not return: empty for this run, uncached, on record.
+    assert out["ZZ000001.1"] == []
+    assert cache.get("ncbi_proteins", "ZZ000001.1") is None
+    assert "did not include" in http.failure_for(
+        http.STAGE_RECORD, "ZZ000001.1"
+    )
+
+
+def test_metadata_for_a_different_record_is_rejected(tmp_cache_dir):
+    """esearch is a text search: a malformed id came back as an unrelated
+    organism (a hantavirus segment as *Danio rerio*) and was cached."""
+    cache = TaxonomyCache(tmp_cache_dir)
+    ncbi = NCBITaxonomy(cache, email="t@e.com")
+    esearch = _ok({"esearchresult": {"idlist": ["1"]}})
+    esummary = _ok({"result": {"1": {
+        "taxid": 7955, "organism": "Danio rerio",
+        "caption": "XM_001234", "accessionversion": "XM_001234.5",
+    }}})
+    with patch("requests.get", side_effect=[esearch, esummary]):
+        assert ncbi.fetch_accession_metadata("NC_078004.1|Northway") is None
+    assert cache.get("ncbi_nuccore", "NC_078004.1|Northway") is None
+    assert "different record (XM_001234.5)" in http.failure_for(
+        http.STAGE_METADATA, "NC_078004.1|Northway"
+    )
+
+
+def test_metadata_for_the_requested_record_ignores_version_and_case(tmp_cache_dir):
+    cache = TaxonomyCache(tmp_cache_dir)
+    ncbi = NCBITaxonomy(cache, email="t@e.com")
+    esearch = _ok({"esearchresult": {"idlist": ["1"]}})
+    esummary = _ok({"result": {"1": {
+        "organism": "HSV-1", "caption": "NC_001806",
+        "accessionversion": "NC_001806.2",
+    }}})
+    with patch("requests.get", side_effect=[esearch, esummary]):
+        meta = ncbi.fetch_accession_metadata("nc_001806")
+    assert meta["organism"] == "HSV-1"
+    assert http.failures() == []
+
+
 def test_failed_nucleotide_batch_is_not_cached_as_not_found(tmp_cache_dir):
     cache = TaxonomyCache(tmp_cache_dir)
     ncbi = NCBITaxonomy(cache, email="t@e.com")
@@ -263,13 +317,20 @@ def test_uniprot_bad_request_is_not_a_network_failure(tmp_cache_dir):
 def test_later_successful_genbank_fetch_clears_the_failure(tmp_cache_dir):
     """The GenBank fetch runs at several pipeline steps; a record that got
     through on a later one must not stay on the failure report."""
+    from tests.test_protein_qc import _GB_TWO_CDS
+
     ncbi = NCBITaxonomy(TaxonomyCache(tmp_cache_dir), email="t@e.com")
+    acc = "MW626064.1"
     with patch("requests.get", return_value=_failing(502)):
-        ncbi.fetch_proteins_batch(["A.1"])
-    assert http.failure_for(http.STAGE_RECORD, "A.1")
+        ncbi.fetch_proteins_batch([acc])
+    assert http.failure_for(http.STAGE_RECORD, acc)
+    # A reply that arrives but does not hold the record is not a success.
     with patch("requests.get", return_value=_ok(text="")):
-        ncbi.fetch_proteins_batch(["A.1"])
-    assert http.failure_for(http.STAGE_RECORD, "A.1") is None
+        ncbi.fetch_proteins_batch([acc])
+    assert http.failure_for(http.STAGE_RECORD, acc)
+    with patch("requests.get", return_value=_ok(text=_GB_TWO_CDS)):
+        ncbi.fetch_proteins_batch([acc])
+    assert http.failure_for(http.STAGE_RECORD, acc) is None
 
 
 def test_lineage_failure_stays_pinned_to_the_record(tmp_cache_dir, make_seq):

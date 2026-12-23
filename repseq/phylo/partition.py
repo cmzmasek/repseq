@@ -72,6 +72,9 @@ from .pipeline import (
     _finalize_tree,
     _write_id_map,
     _write_short_id_fasta,
+    fit_fragments_onto,
+    forget_fitted,
+    partial_split,
 )
 
 logger = logging.getLogger(__name__)
@@ -364,12 +367,19 @@ def build_partitioned_phylogeny(
     extra_files: list[Path] = []
     used_nexus: set[str] = set()
     any_trimmed = False
+    fitted_labels: list[tuple[str, Path]] = []
+    fitted_rep_ids: set[str] = set()
     for family_label, bodies in fam_bodies:
         fam_reps = [r for r in leaf_reps if r.id in bodies]
+        # Partial records are held back from THIS family's alignment and
+        # fitted onto it after trimming, exactly as in the single-MSA path,
+        # so a family's full-length columns do not depend on whether a
+        # fragment carried that family.
+        fam_backbone, fam_frags = partial_split(fam_reps, cfg)
         in_fa = out_dir / f"{prefix}_partin_{_nexus_safe(family_label)}.fasta"
         msa_fa = out_dir / f"{prefix}_msa_{family_label}.fasta"
         _write_short_id_fasta(
-            fam_reps, id_map, in_fa, bodies=bodies, labels=labels,
+            fam_backbone, id_map, in_fa, bodies=bodies, labels=labels,
         )
         logger.info(
             "[phylo] partition: aligning family %s (%d sequences)…",
@@ -420,6 +430,21 @@ def build_partitioned_phylogeny(
         else:
             aligned = raw_aligned
 
+        if fam_frags:
+            extra_files.extend(fit_fragments_onto(
+                msa_fa, fam_frags, id_map,
+                cfg=cfg, out_dir=out_dir,
+                file_prefix=f"{prefix}_{_nexus_safe(family_label)}",
+                label=f"partition {family_label}",
+                bodies=bodies, labels=labels,
+            ))
+            fitted_labels.append((f"partition {family_label}", msa_fa))
+            fitted_rep_ids.update(r.id for r in fam_frags)
+            # Re-read: the fragments are now rows in this family's MSA.
+            # `raw_aligned` stays the backbone-only untrimmed alignment, so
+            # the untrimmed companion supermatrix keeps its original rows.
+            aligned = read_msa(msa_fa)
+
         nexus_name = _unique(_nexus_safe(family_label), used_nexus)
         fam_msas.append((family_label, nexus_name, aligned))
         fam_msas_raw.append((family_label, nexus_name, raw_aligned))
@@ -427,6 +452,19 @@ def build_partitioned_phylogeny(
     supermatrix, blocks = build_supermatrix(fam_msas, list(id_map.keys()))
     msa_fasta = out_dir / f"{prefix}_msa.fasta"
     _write_supermatrix_fasta(supermatrix, id_map, labels, msa_fasta)
+    # The supermatrix rows of the fitted fragments are fragments too. Each
+    # family's file was registered by fit_fragments_onto; the joined file is
+    # written here, so it is registered here — otherwise the conservation
+    # sweep scores the genome alignment WITH the mostly-gap rows it drops
+    # from every per-family one.
+    if fitted_labels:
+        _short_by_real = {real: short for short, real in id_map.items()}
+        cfg.setdefault("_partial_runtime", {}).setdefault(
+            "msa_fragment_rows", {}
+        )[str(msa_fasta.resolve())] = sorted(
+            _short_by_real[rid] for rid in fitted_rep_ids
+            if rid in _short_by_real
+        )
 
     trim_note = None
     if any_trimmed:
@@ -460,6 +498,10 @@ def build_partitioned_phylogeny(
             partition_has_models=partition_has_models,
         )
     except IQTreeError as exc:
+        # No tree: withdraw the "fitted into this tree" records.
+        for _label, _fa in fitted_labels:
+            forget_fitted(cfg, _label, _fa)
+        forget_fitted(cfg, "", msa_fasta)
         raise PhyloError(str(exc)) from exc
 
     written_extras = [summary_path] if summary_path.exists() else []

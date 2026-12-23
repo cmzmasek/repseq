@@ -619,6 +619,22 @@ DEFAULTS: dict[str, Any] = {
             # between marker trees is the reassortment/recombination
             # signal. Needs >= 2 trees to compare; soft-fails otherwise.
             "incongruence": True,
+            # Pairwise RF table for the POLYPROTEIN PEPTIDE trees, written
+            # as {prefix}_peptide_incongruence.tsv inside the polyprotein
+            # subdirectory. OFF by default and deliberately a SEPARATE file:
+            # `incongruence` above compares whole-genome markers — different
+            # genes across a genome — and peptides of one polyprotein answer
+            # a different question, so mixing them would change that table's
+            # meaning for every existing config.
+            #
+            # Turn this on for a virus whose genome IS one ORF (picorna-,
+            # flavi-, and other polyprotein viruses): there the mature
+            # peptides ARE the genes, so peptide-vs-peptide and
+            # peptide-vs-genome incongruence is exactly the
+            # recombination signal, and without this it has to be computed
+            # by hand after the run. Includes the --phylo genome tree, the
+            # whole-polyprotein tree and the 2M codon tree when they exist.
+            "peptide_incongruence": False,
             # MAFFT args for the per-protein (single-gene) alignments.
             # Default is empty → MAFFT --auto (fast; size-adaptive), the
             # same as the whole-genome tree. For a high-accuracy
@@ -660,6 +676,54 @@ DEFAULTS: dict[str, Any] = {
                 "mode": "automated1",
                 "extra_args": [],
             },
+        },
+        # Codon-aware nucleotide tree (2M), triggered with --codon-phylo or
+        # by setting `enabled: true` here. NON-SEGMENTED runs only (the
+        # segmented side already has per-segment NT trees, 2K).
+        #
+        # Requires --phylo, because it does not build an alignment: it
+        # BACK-TRANSLATES the protein alignment --phylo produced, one codon
+        # per aligned residue. Aligning the genomes with MAFFT instead would
+        # scatter gaps out of frame and pull in the UTRs; back-translation
+        # keeps frame by construction and makes the nucleotide and protein
+        # trees share columns, so they differ only in substitution signal.
+        #
+        # The coding sequence is DERIVED from each representative's own
+        # genome (translate in each frame, match the stored /translation back
+        # onto it) because the cached GenBank records hold only the
+        # amino-acid translation, with no CDS coordinates. Every record's
+        # outcome is written to {prefix}_codon_backtranslation.tsv; a record
+        # whose translation no frame explains is reported there and left out
+        # of the tree rather than patched.
+        "codon_tree": {
+            "enabled": False,
+            # codon_position: three charsets (1-N\3, 2-N\3, 3-N\3) so
+            # IQ-TREE fits a model per codon position. That is also the
+            # cheapest saturation diagnostic available — a third position
+            # with a far higher rate and much longer subtree means the
+            # synonymous signal is saturated at this depth and the tree
+            # should be read as a within-species instrument only.
+            # none: one model over all columns.
+            "partition": "codon_position",
+            # Optional pinned model per codon position, keyed pos1/pos2/pos3
+            # (e.g. {pos1: GTR+G, pos2: GTR+G, pos3: GTR+G}). Pin ALL THREE
+            # or none: IQ-TREE cannot mix pinned models with per-partition
+            # ModelFinder in one charpartition, so a partial pin is dropped
+            # with a warning and all three fall back to ModelFinder.
+            "models": {},
+            # Amino-acid identity required between a representative's stored
+            # translation and the translation of the CDS located on its
+            # genome. 1.0 (exact) by default: on an unspliced single-ORF
+            # genome anything less means a frameshift annotation, an editing
+            # event or a genome/translation mismatch, all of which are worth
+            # seeing in the audit rather than averaging into a tree.
+            # Positions where either side is X/B/Z/J are excluded from the
+            # comparison, so a single ambiguous codon never costs a record.
+            "min_aa_identity": 1.0,
+            # Also search the reverse complement. Off by default: viral
+            # genomes are deposited in mRNA sense, so searching the reverse
+            # strand can only invent spurious matches.
+            "allow_reverse_complement": False,
         },
         # Pre-cluster overview tree (2H, v0.32.0+), triggered with
         # --pre-cluster-tree or by setting `enabled: true` here. Builds a
@@ -790,6 +854,28 @@ DEFAULTS: dict[str, Any] = {
             "enabled": False,
             "ids": [],
             "ids_file": None,
+        },
+        # partial_records: named partial-GENE records (an N-gene amplicon,
+        # an nsp12 fragment) that must appear in the panel and in the tree
+        # of the gene they span. Relaxes the HMM gating that is designed to
+        # reject short matches — for the LISTED records only; every other
+        # record gates exactly as before. Own dedicated id list, like
+        # `exclude`. Listing a record also implies protection against the
+        # genome-length filter and a waiver of the two marker-quality
+        # checks (length_aa, Met-start), since a partial record fails all
+        # three by construction. Audited in {prefix}_partial_records.tsv.
+        "partial_records": {
+            "ids": [],
+            "ids_file": None,
+            # Replaces hmm.relative_length_cutoff for these records.
+            "min_coverage": 0.15,
+            # Accept a multidomain token when only SOME of its named HMMs
+            # are present (order still enforced on the ones that are).
+            "allow_partial_architecture": True,
+            # Replaces a polyprotein spec's min_peptides_hit for these
+            # records, so a fragment of a polyprotein is still identified
+            # as the parent CDS.
+            "min_peptides_hit": 1,
         },
     },
 }
@@ -943,6 +1029,11 @@ def _deep_merge(base: dict, override: dict) -> dict:
     for key, value in override.items():
         if key in result and isinstance(result[key], dict) and isinstance(value, dict):
             result[key] = _deep_merge(result[key], value)
+        elif value is None and isinstance(result.get(key), dict):
+            # A bare `block:` line (every key under it commented out) loads
+            # as None. It means "nothing to override", not "replace the
+            # whole block with None" — which later crashed on `.get`.
+            continue
         else:
             result[key] = copy.deepcopy(value)
     return result
@@ -2103,6 +2194,64 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
         )
     if "incongruence" in pp_cfg and not isinstance(pp_cfg["incongruence"], bool):
         errors.append("phylo.per_protein.incongruence must be a boolean")
+    if ("peptide_incongruence" in pp_cfg
+            and not isinstance(pp_cfg["peptide_incongruence"], bool)):
+        errors.append(
+            "phylo.per_protein.peptide_incongruence must be a boolean"
+        )
+
+    # Codon tree (2M).
+    ct_cfg = phylo_cfg.get("codon_tree", {}) or {}
+    if "enabled" in ct_cfg and not isinstance(ct_cfg["enabled"], bool):
+        errors.append("phylo.codon_tree.enabled must be a boolean")
+    part = ct_cfg.get("partition", "codon_position")
+    if part not in ("codon_position", "none"):
+        errors.append(
+            "phylo.codon_tree.partition must be 'codon_position' or 'none', "
+            f"got {part!r}"
+        )
+    mai = ct_cfg.get("min_aa_identity", 1.0)
+    if isinstance(mai, bool) or not isinstance(mai, (int, float)) \
+            or not 0.0 < float(mai) <= 1.0:
+        errors.append(
+            "phylo.codon_tree.min_aa_identity must be a number in (0, 1]"
+        )
+    if ("allow_reverse_complement" in ct_cfg
+            and not isinstance(ct_cfg["allow_reverse_complement"], bool)):
+        errors.append(
+            "phylo.codon_tree.allow_reverse_complement must be a boolean"
+        )
+    ct_models = ct_cfg.get("models", {})
+    if ct_models in (None, {}):
+        pass
+    elif not isinstance(ct_models, dict):
+        errors.append(
+            "phylo.codon_tree.models must be a mapping of pos1/pos2/pos3 to "
+            "model names"
+        )
+    else:
+        bad = sorted(k for k in ct_models if k not in ("pos1", "pos2", "pos3"))
+        if bad:
+            errors.append(
+                "phylo.codon_tree.models keys must be pos1, pos2 or pos3; "
+                f"got {', '.join(bad)}"
+            )
+        for key, val in ct_models.items():
+            if not isinstance(val, str) or not val.strip():
+                errors.append(
+                    f"phylo.codon_tree.models.{key} must be a model name string"
+                )
+            elif val.strip().upper() in ("MFP", "MF", "TEST", "TESTONLY"):
+                # A model-SELECTION strategy here would be written into the
+                # NEXUS charpartition, where IQ-TREE reads it as a filename
+                # and aborts. Leave `models` empty for ModelFinder instead.
+                errors.append(
+                    f"phylo.codon_tree.models.{key} is {val!r}, a model-"
+                    "selection strategy, not a model. IQ-TREE reads it as a "
+                    "filename inside a charpartition and aborts. Leave "
+                    "phylo.codon_tree.models empty to run ModelFinder per "
+                    "codon position."
+                )
     pp_mafft = pp_cfg.get("mafft", {}) or {}
     pp_mafft_extra = pp_mafft.get("extra_args", [])
     if not isinstance(pp_mafft_extra, list) or not all(
@@ -2420,6 +2569,63 @@ def validate_config(cfg: dict[str, Any]) -> list[str]:
                 f"{', '.join(shown[:10])}"
                 f"{' …' if len(shown) > 10 else ''}. An id cannot be both "
                 "removed and guaranteed — remove it from one list."
+            )
+
+    # Partial-gene records (overrides.partial_records): own dedicated id list.
+    pr = ov.get("partial_records", {}) or {}
+    pr_ids = pr.get("ids", [])
+    if pr_ids is not None and not isinstance(pr_ids, list):
+        errors.append(
+            "overrides.partial_records.ids must be a list of accession/id strings"
+        )
+    pr_file = pr.get("ids_file")
+    if pr_file is not None and not isinstance(pr_file, str):
+        errors.append(
+            "overrides.partial_records.ids_file must be a path string (or null)"
+        )
+    mc = pr.get("min_coverage", 0.15)
+    if not isinstance(mc, (int, float)) or isinstance(mc, bool) or not (0 < mc <= 1):
+        errors.append(
+            "overrides.partial_records.min_coverage must be a number in (0, 1] "
+            "— the fraction of the HMM model a hit must span. Pick it from the "
+            "data: just below the coverage the listed fragments actually reach."
+        )
+    if "allow_partial_architecture" in pr and not isinstance(
+        pr.get("allow_partial_architecture"), bool
+    ):
+        errors.append(
+            "overrides.partial_records.allow_partial_architecture must be a boolean"
+        )
+    mph_p = pr.get("min_peptides_hit", 1)
+    if not isinstance(mph_p, int) or isinstance(mph_p, bool) or mph_p < 1:
+        errors.append(
+            "overrides.partial_records.min_peptides_hit must be an integer >= 1"
+        )
+    # Contradiction guard: an id cannot be both blocklisted and listed as a
+    # partial record to keep. Mirrors the exclude/keep guard above.
+    if isinstance(pr_ids, list) and (pr_file is None or isinstance(pr_file, str)) \
+            and types_ok and (pr_ids or pr_file):
+        from .overrides import (
+            _norm_id, _strip_version, resolve_ids, resolve_raw_ids,
+        )
+
+        partial_set = resolve_ids({"ids": pr_ids, "ids_file": pr_file})
+        exclude_set_p = resolve_ids({"ids": ex_ids, "ids_file": ex_file})
+        clash_p = partial_set & exclude_set_p
+        if clash_p:
+            raw_p = resolve_raw_ids({"ids": pr_ids, "ids_file": pr_file})
+            shown_p = [
+                r for r in raw_p
+                if (_norm_id(r) in clash_p
+                    or _strip_version(_norm_id(r) or "") in clash_p)
+            ] or sorted(clash_p)
+            errors.append(
+                "overrides.exclude lists id(s) that are also listed under "
+                "overrides.partial_records: "
+                f"{', '.join(shown_p[:10])}"
+                f"{' …' if len(shown_p) > 10 else ''}. An id cannot be both "
+                "removed from the input and kept as a partial record — remove "
+                "it from one list."
             )
 
     # output.polyprotein_report.wall_warning — the peptide-coverage alarm knobs.

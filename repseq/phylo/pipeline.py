@@ -39,6 +39,7 @@ the existing ``--plot`` behaviour.
 from __future__ import annotations
 
 import logging
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -64,7 +65,8 @@ from .lca import (
     suppress_same_species_pairs,
 )
 from .coloring import ColorScheme, build_color_scheme
-from .mafft import MafftError, run_mafft
+from .mafft import MafftError, run_mafft, run_mafft_add_fragments
+from ..overrides import partial_record_ids, record_is_partial
 from . import trimal as trimal_mod
 from .trimal import maybe_trim
 from .phyloxml_writer import write_phyloxml
@@ -135,6 +137,163 @@ def _build_id_map(reps: list[Sequence]) -> dict[str, str]:
     identical ids — convenient for diff-based comparison.
     """
     return {_SHORT_ID_FMT.format(i + 1): rep.id for i, rep in enumerate(reps)}
+
+
+def partial_split(
+    reps: list[Sequence], cfg: dict[str, Any],
+    partial_ids: Optional[set[str]] = None,
+) -> tuple[list[Sequence], list[Sequence]]:
+    """Split ``reps`` into (full-length backbone, listed partial records).
+
+    A partial record (``overrides.partial_records``) is held back from the
+    main MAFFT run and fitted onto the finished backbone alignment instead;
+    see :func:`fit_fragments_onto`. Returns ``(reps, [])`` unchanged when
+    the block is empty, when nothing matches, or when fewer than two
+    full-length members would be left — MAFFT needs at least two sequences
+    to build a backbone, so in that case everything is aligned together
+    (the caller says so on stderr).
+
+    ``partial_ids`` names the rep ids that are fragments IN THIS ALIGNMENT.
+    A segmented isolate with one partial segment is a fragment only in the
+    trees built from that segment; its other segments are full length and
+    belong in their backbones. ``None`` uses the any-segment rule, which is
+    right for a whole-isolate (genome) alignment and for non-segmented runs.
+    """
+    def _is_frag(r: Sequence) -> bool:
+        if partial_ids is not None:
+            return r.id in partial_ids
+        return record_is_partial(r)
+
+    frags = [r for r in reps if _is_frag(r)]
+    if not frags:
+        return list(reps), []
+    backbone = [r for r in reps if not _is_frag(r)]
+    if len(backbone) < 2:
+        return list(reps), []
+    return backbone, frags
+
+
+def fit_fragments_onto(
+    msa_fasta: Path,
+    fragment_reps: list[Sequence],
+    id_map: dict[str, str],
+    *,
+    cfg: dict[str, Any],
+    out_dir: Path,
+    file_prefix: str,
+    label: str,
+    bodies: Optional[dict[str, str]] = None,
+    labels: Optional[dict[str, str]] = None,
+    sources: Optional[dict[str, list[str]]] = None,
+) -> list[Path]:
+    """Fit ``fragment_reps`` onto the finished alignment at ``msa_fasta``.
+
+    Overwrites ``msa_fasta`` in place with the combined alignment and
+    returns the extra files worth keeping (the pre-fit backbone copy and
+    the fragment input). Call this AFTER any trimming: the columns to keep
+    are then decided by the full-length data alone, exactly as in a run
+    with no fragments, and ``--keeplength`` stops the fragments adding
+    columns back. The retained ``*_untrimmed.fasta`` companion is therefore
+    the BACKBONE's untrimmed alignment — it carries no fragment rows.
+
+    Raises :class:`PhyloError` if MAFFT fails; a leaf the user explicitly
+    asked for must not vanish quietly.
+    """
+    frag_fa = out_dir / f"{file_prefix}_fragments.fasta"
+    backbone_msa = out_dir / f"{file_prefix}_msa_backbone.fasta"
+    _write_short_id_fasta(
+        fragment_reps, id_map, frag_fa, bodies=bodies, labels=labels,
+    )
+    n_before = _msa_width(msa_fasta)
+    try:
+        if backbone_msa.exists():
+            backbone_msa.unlink()
+        shutil.copyfile(msa_fasta, backbone_msa)
+        run_mafft_add_fragments(
+            backbone_msa, frag_fa, msa_fasta, cfg, keeplength=True,
+        )
+    except MafftError as exc:
+        raise PhyloError(
+            f"fitting partial records onto the backbone alignment failed "
+            f"for {label}: {exc}"
+        ) from exc
+    n_after = _msa_width(msa_fasta)
+    print(
+        f"[phylo] {label}: {len(fragment_reps)} partial record(s) fitted "
+        f"onto the fixed backbone ({n_before} columns"
+        + (f" → {n_after}" if n_after != n_before else ", unchanged") + ")",
+        file=sys.stderr,
+    )
+    runtime = cfg.setdefault("_partial_runtime", {})
+    runtime.setdefault("trees", {})[label] = {
+        "n_fragments": len(fragment_reps),
+        "columns": n_after,
+        "fragment_ids": sorted(r.id for r in fragment_reps),
+        # The LISTED records behind those leaves. A segmented leaf is a
+        # CONCAT, whose id no user ever listed; the partial-records table
+        # must be able to tie the tree back to the accession that was.
+        "record_ids": sorted({
+            rid for r in fragment_reps
+            for rid in ((sources or {}).get(r.id) or partial_record_ids(r))
+        }),
+    }
+    # Record WHICH rows of THIS alignment file are fragments, keyed by the
+    # path relative to the output dir. The conservation sweep works from
+    # files on disk with no Sequence objects in hand, and a short id is only
+    # unique within one tree, so the file path is the only key that can
+    # identify a row unambiguously. Dropping exactly these rows leaves the
+    # backbone alignment — identical, column for column, to a run with no
+    # fragments, which is what makes the two runs' scores comparable.
+    short_by_real = {real: short for short, real in id_map.items()}
+    # Key by the RESOLVED ABSOLUTE path. A relative key would be ambiguous:
+    # the per-protein builders pass their own subdirectory as out_dir, so the
+    # same alignment is "Nucleocapsid_msa.fasta" here but
+    # "<prefix>_extra_protein/Nucleocapsid_msa.fasta" to the conservation
+    # sweep, which walks from the run's top-level output dir. Keying on the
+    # absolute path removes the mismatch for every caller.
+    runtime.setdefault("msa_fragment_rows", {})[str(msa_fasta.resolve())] = sorted(
+        short_by_real[r.id] for r in fragment_reps if r.id in short_by_real
+    )
+    return [backbone_msa, frag_fa]
+
+
+def forget_fitted(cfg: dict[str, Any], label: str,
+                  msa_fasta: Optional[Path] = None) -> None:
+    """Withdraw what :func:`fit_fragments_onto` recorded for ``label``.
+
+    The fit is recorded before the tree is inferred. If inference then
+    fails there is no tree, and ``{prefix}_partial_records.tsv`` and the
+    Methods text must not report the fragment as placed in one.
+    """
+    runtime = (cfg or {}).get("_partial_runtime") or {}
+    (runtime.get("trees") or {}).pop(label, None)
+    if msa_fasta is not None:
+        (runtime.get("msa_fragment_rows") or {}).pop(
+            str(Path(msa_fasta).resolve()), None)
+
+
+def _msa_width(path: Path) -> int:
+    """Column count of the first record in a FASTA alignment (0 if empty).
+
+    Used to report whether fitting fragments onto a fixed backbone changed
+    the alignment width — with ``--keeplength`` it must not, so a change is
+    worth seeing rather than discovering later in a column-indexed product.
+    """
+    width = 0
+    try:
+        with open(path) as fh:
+            started = False
+            for line in fh:
+                if line.startswith(">"):
+                    if started:
+                        break
+                    started = True
+                    continue
+                if started:
+                    width += len(line.strip())
+    except OSError:
+        return 0
+    return width
 
 
 def _write_short_id_fasta(
@@ -297,6 +456,64 @@ def _build_tree(
     basis_architecture: Optional[str] = None,
     basis_families: Optional[list[str]] = None,
     basis_parent: Optional[str] = None,
+    pre_aligned_msa: Optional[Path] = None,
+    partition_file: Optional[Path] = None,
+    partition_has_models: bool = False,
+    id_map: Optional[dict[str, str]] = None,
+    partial_sources: Optional[dict[str, list[str]]] = None,
+) -> list[Path]:
+    """Thin wrapper: see :func:`_build_tree_impl`. If anything after the
+    fragments were fitted fails, the record of that fit is withdrawn, so a
+    tree that was never built is not reported as holding a fragment."""
+    try:
+        return _build_tree_impl(
+            representatives, bodies, is_protein=is_protein, cfg=cfg,
+            out_dir=out_dir, file_prefix=file_prefix,
+            xml_name_prefix=xml_name_prefix, color_scheme=color_scheme,
+            leaf_protein_ids=leaf_protein_ids,
+            mafft_extra_args=mafft_extra_args, mafft_use_auto=mafft_use_auto,
+            domain_architecture=domain_architecture,
+            trimal_settings=trimal_settings, taxonomy_review=taxonomy_review,
+            basis_role=basis_role, basis_family=basis_family,
+            basis_segment=basis_segment,
+            basis_architecture=basis_architecture,
+            basis_families=basis_families, basis_parent=basis_parent,
+            pre_aligned_msa=pre_aligned_msa, partition_file=partition_file,
+            partition_has_models=partition_has_models, id_map=id_map,
+            partial_sources=partial_sources,
+        )
+    except Exception:
+        forget_fitted(cfg, file_prefix, out_dir / f"{file_prefix}_msa.fasta")
+        raise
+
+
+def _build_tree_impl(
+    representatives: list[Sequence],
+    bodies: dict[str, str],
+    *,
+    is_protein: bool,
+    cfg: dict[str, Any],
+    out_dir: Path,
+    file_prefix: str,
+    xml_name_prefix: str,
+    color_scheme: Optional[ColorScheme] = None,
+    leaf_protein_ids: Optional[dict[str, set[str]]] = None,
+    mafft_extra_args: Optional[list[str]] = None,
+    mafft_use_auto: bool = True,
+    domain_architecture: bool = False,
+    trimal_settings: Optional[dict[str, Any]] = None,
+    taxonomy_review: bool = False,
+    basis_role: Optional[str] = None,
+    basis_family: Optional[str] = None,
+    basis_segment: Optional[str] = None,
+    basis_architecture: Optional[str] = None,
+    basis_families: Optional[list[str]] = None,
+    basis_parent: Optional[str] = None,
+    pre_aligned_msa: Optional[Path] = None,
+    partition_file: Optional[Path] = None,
+    partition_has_models: bool = False,
+    id_map: Optional[dict[str, str]] = None,
+    partial_sources: Optional[dict[str, list[str]]] = None,
 ) -> list[Path]:
     """Build one MSA + tree + phyloXML from a list of leaves.
 
@@ -321,9 +538,38 @@ def _build_tree(
     ``domain_architecture`` (per-protein trees) makes the writer emit a
     ``<domain_architecture>`` from each shown CDS's HMM hits.
     Raises :class:`PhyloError` on any binary/parse failure.
+
+    ``pre_aligned_msa`` supplies the alignment instead of building one, which
+    skips MAFFT **and** trimAl: the 2M codon tree back-translates an alignment
+    that already exists, and re-aligning or re-trimming it at nucleotide level
+    would break the codon frame the whole method depends on. ``bodies`` is then
+    unused for the alignment. The rows of that alignment already carry short
+    ids, so the caller MUST pass the matching ``id_map`` (short id → rep id,
+    in ``representatives`` order): numbering the leaves afresh here would
+    attach each row to the wrong representative whenever the alignment holds
+    a subset of the list it was numbered from.
+    ``partition_file`` / ``partition_has_models`` are passed through to
+    IQ-TREE for a per-codon-position model.
+
+    ``partial_sources`` maps each leaf that is a partial-gene fragment IN
+    THIS TREE to the listed record id(s) it comes from (see
+    :func:`partial_split`); ``None`` uses the any-segment rule.
     """
+    partial_ids = (
+        set(partial_sources) if partial_sources is not None else None
+    )
     tree_tool = _pick_tree_tool(cfg, is_protein)
-    id_map = _build_id_map(representatives)
+    if id_map is None:
+        if pre_aligned_msa is not None:
+            raise PhyloError(
+                "a pre-aligned MSA needs the id map its rows were written "
+                "under"
+            )
+        id_map = _build_id_map(representatives)
+    elif list(id_map.values()) != [r.id for r in representatives]:
+        raise PhyloError(
+            "the supplied id map does not list the representatives in order"
+        )
 
     input_fasta = out_dir / f"{file_prefix}_phylo_input.fasta"
     msa_fasta = out_dir / f"{file_prefix}_msa.fasta"
@@ -345,10 +591,37 @@ def _build_tree(
         short: format_leaf_label(rep, fmt, **opts)
         for short, rep in zip(short_ids, representatives)
     }
-    _write_short_id_fasta(
-        representatives, id_map, input_fasta,
-        bodies=bodies, labels=labels,
+    # Partial-gene records (overrides.partial_records) do NOT join the main
+    # MAFFT run: the full-length members are aligned on their own and the
+    # fragments are fitted onto that finished alignment afterwards. See
+    # partial_split / fit_fragments_onto for why.
+    backbone_reps, fragment_reps = (
+        (representatives, []) if pre_aligned_msa is not None
+        else partial_split(representatives, cfg, partial_ids)
     )
+    if not fragment_reps and pre_aligned_msa is None:
+        _listed = [
+            r for r in representatives
+            if (r.id in partial_ids if partial_ids is not None
+                else record_is_partial(r))
+        ]
+        if _listed:
+            print(
+                f"[phylo] {file_prefix}: {len(_listed)} partial record(s) "
+                f"but fewer than 2 full-length members — aligning everything "
+                f"together instead of fitting onto a backbone.",
+                file=sys.stderr,
+            )
+
+    if pre_aligned_msa is None:
+        # Only the BACKBONE goes in here — this is what MAFFT aligns. The
+        # fragments get their own file from fit_fragments_onto, which is
+        # KEPT (this temp input is deleted at the end of the run), so the
+        # fragment input stays auditable.
+        _write_short_id_fasta(
+            backbone_reps, id_map, input_fasta,
+            bodies=bodies, labels=labels,
+        )
     _write_id_map(id_map, id_map_path)
 
     # Resolve the MAFFT command once — used for both the run and the
@@ -363,13 +636,20 @@ def _build_tree(
         mafft_args_used = list(mafft_cfg.get("extra_args", []) or [])
         mafft_auto_used = bool(mafft_cfg.get("use_auto", True))
 
-    try:
-        run_mafft(
-            input_fasta, msa_fasta, cfg,
-            extra_args=mafft_args_used, use_auto=mafft_auto_used,
-        )
-    except MafftError as exc:
-        raise PhyloError(str(exc)) from exc
+    if pre_aligned_msa is None:
+        try:
+            run_mafft(
+                input_fasta, msa_fasta, cfg,
+                extra_args=mafft_args_used, use_auto=mafft_auto_used,
+            )
+        except MafftError as exc:
+            raise PhyloError(str(exc)) from exc
+    else:
+        # 2M: the caller has already produced the alignment (a codon
+        # alignment back-translated from a protein MSA). Copy rather than
+        # move, so the caller's file survives for the record.
+        if Path(pre_aligned_msa) != msa_fasta:
+            shutil.copyfile(pre_aligned_msa, msa_fasta)
 
     written_extras: list[Path] = []
 
@@ -379,7 +659,13 @@ def _build_tree(
     # on a soft-fail (disabled / binary missing / degenerate) the MAFFT
     # output stays as _msa.fasta and the tree is built untrimmed.
     trim_note_str: Optional[str] = None
-    if trimal_settings and trimal_settings.get("enabled"):
+    if pre_aligned_msa is not None:
+        # Deliberately no trimAl: trimming a codon alignment column by column
+        # would break frame. The codon path does its trimming at the PROTEIN
+        # level, before back-translation (trimal -backtrans), so the columns
+        # already match the protein tree's.
+        pass
+    elif trimal_settings and trimal_settings.get("enabled"):
         untrimmed = out_dir / f"{file_prefix}_msa_untrimmed.fasta"
         try:
             if untrimmed.exists():
@@ -403,13 +689,32 @@ def _build_tree(
                 except OSError:
                     pass
 
+    # Fit the partial records onto the finished backbone alignment, after
+    # any trimming (see fit_fragments_onto for why that order).
+    if fragment_reps:
+        written_extras.extend(fit_fragments_onto(
+            msa_fasta, fragment_reps, id_map,
+            cfg=cfg, out_dir=out_dir, file_prefix=file_prefix,
+            label=file_prefix, bodies=bodies, labels=labels,
+            sources=partial_sources,
+        ))
+
     chosen_models: dict[str, str] = {}
     if tree_tool == "iqtree":
         try:
+            # Only pass the partition arguments when there IS a partition, so
+            # every existing caller invokes run_iqtree exactly as before.
+            part_kwargs = {}
+            if partition_file is not None:
+                part_kwargs = {
+                    "partition_file": partition_file,
+                    "partition_has_models": partition_has_models,
+                }
             run_iqtree(
                 msa_fasta, newick_path, cfg,
                 is_protein=is_protein,
                 summary_path=iqtree_summary_path,
+                **part_kwargs,
             )
         except IQTreeError as exc:
             raise PhyloError(str(exc)) from exc
@@ -459,7 +764,8 @@ def _build_tree(
         color_scheme=color_scheme,
         leaf_protein_ids=leaf_protein_ids,
         domain_architecture=domain_architecture,
-        input_fasta=input_fasta,
+        input_fasta=input_fasta if pre_aligned_msa is None else None,
+        pre_aligned=pre_aligned_msa is not None,
         trim_note=trim_note_str,
         run_review=taxonomy_review,
         basis_role=basis_role,
@@ -468,6 +774,7 @@ def _build_tree(
         basis_architecture=basis_architecture,
         basis_families=basis_families,
         basis_parent=basis_parent,
+        partial_ids=partial_ids,
     )
 
 
@@ -491,6 +798,7 @@ def _finalize_tree(
     leaf_protein_ids: Optional[dict[str, set[str]]] = None,
     domain_architecture: bool = False,
     input_fasta: Optional[Path] = None,
+    pre_aligned: bool = False,
     extra_outputs: Optional[list[Path]] = None,
     trim_note: Optional[str] = None,
     run_review: bool = False,
@@ -500,6 +808,7 @@ def _finalize_tree(
     basis_architecture: Optional[str] = None,
     basis_families: Optional[list[str]] = None,
     basis_parent: Optional[str] = None,
+    partial_ids: Optional[set[str]] = None,
 ) -> list[Path]:
     """Shared post-tree tail: parse Newick → root → LCA → phyloXML.
 
@@ -532,6 +841,21 @@ def _finalize_tree(
         raise PhyloError(f"could not parse Newick {newick_path}: {exc}") from exc
 
     reps_by_short_id = dict(zip(id_map.keys(), representatives))
+
+    # Partial-gene records among these leaves. Derived HERE, from the
+    # policy and the leaf set, rather than passed in: every caller of this
+    # tail (the concat-then-align builder AND the partitioned supermatrix)
+    # then marks them the same way, and the marking follows the RECORD, not
+    # whichever alignment route produced the MSA. With no partial records
+    # the set is empty and the phyloXML is byte-identical to before.
+    # A caller that knows better (a per-segment or per-marker tree of a
+    # segmented run, where only ONE segment of the isolate is partial) passes
+    # `partial_ids`.
+    _partial_rep_ids: set[str] = (
+        {r.id for r in representatives if r.id in partial_ids}
+        if partial_ids is not None
+        else {r.id for r in representatives if record_is_partial(r)}
+    )
 
     rooting_cfg = (cfg or {}).get("phylo", {}).get("rooting", {}) or {}
     rooting_method_req = rooting_cfg.get("method", "auto")
@@ -584,7 +908,15 @@ def _finalize_tree(
             cfg=cfg or {},
             prefix=xml_name_prefix,
             alphabet=alphabet_label,
-            msa_tool="MAFFT",
+            # Attribute the alignment honestly: on the pre-aligned path
+            # MAFFT never saw these sequences. It aligned the PROTEINS this
+            # alignment was derived from, and saying "MAFFT" flat would put a
+            # claim in the Methods-bound description that is not true of this
+            # tree's columns.
+            msa_tool=(
+                "back-translated from the protein MSA (MAFFT)"
+                if pre_aligned else "MAFFT"
+            ),
             msa_version=mafft_mod.tool_version(),
             tree_tool="IQ-TREE" if tree_tool == "iqtree" else "FastTree",
             tree_version=(
@@ -604,6 +936,16 @@ def _finalize_tree(
             leaf_protein_ids=leaf_protein_ids,
             domain_architecture=domain_architecture,
             trim_note=trim_note,
+            # A partial record's placement rests on a fraction of the gene,
+            # so the leaf says so on its face — 2L draws leaf NAMES, not
+            # properties, and a PDF reader must not have to know which
+            # accessions were listed. The machine-readable twin is the
+            # repseq:partial_match property below.
+            label_prefix_by_id=(
+                {rid: "[partial] " for rid in _partial_rep_ids}
+                if _partial_rep_ids else None
+            ),
+            partial_ids=_partial_rep_ids or None,
             basis_role=basis_role,
             basis_family=basis_family,
             basis_segment=basis_segment,

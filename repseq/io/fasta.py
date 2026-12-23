@@ -104,6 +104,21 @@ _REFSEQ_PREFIXES = (
 )
 
 
+# A database accession glued to more text by a pipe, with no space between:
+# ">NC_078003.1|Northway virus segment L". Deliberately narrow — only the
+# INSDC nucleotide / protein, WGS and RefSeq shapes — so a user's own
+# "SAMPLE1|a" / "SAMPLE1|b" ids are left alone. The shape alone cannot
+# protect ids that happen to LOOK like an accession ("ID00012|a" /
+# "ID00012|b"), nor one record cut into pieces ("MN908947.3|S" /
+# "MN908947.3|N"): read_fasta therefore checks each file first and keeps the
+# whole token wherever reading the accession alone would give two records
+# the same id (see _colliding_piped_accessions).
+_PIPED_ACCESSION_RE = re.compile(
+    r"^(?P<accession>(?:[A-Z]{1,2}\d{5,6}|[A-Z]{2}\d{8}|[A-Z]{3}\d{5,7}"
+    r"|[A-Z]{4,6}\d{8,10}|[A-Z]{2}_\d{6,9})(?:\.\d+)?)\|(?P<rest>.*)$"
+)
+
+
 def _is_refseq(accession: Optional[str]) -> bool:
     if not accession:
         return False
@@ -195,8 +210,31 @@ def _parse_ncbi_header(header: str) -> dict:
     }
 
 
-def parse_header(header: str) -> dict:
-    """Auto-detect header format and return extracted fields."""
+def _colliding_piped_accessions(path: Path) -> set[str]:
+    """Accessions that reading ``ACC|text`` as ``ACC`` would give to MORE
+    than one record of this file.
+
+    One cheap pass over the header lines. A collision means the text after
+    the pipe is what tells the records apart, so it must stay in the id.
+    """
+    counts: dict[str, int] = {}
+    with open(path) as fh:
+        for line in fh:
+            if not line.startswith(">"):
+                continue
+            token = (line[1:].split() or [""])[0]
+            m = _PIPED_ACCESSION_RE.match(token)
+            key = m.group("accession") if m else token
+            counts[key] = counts.get(key, 0) + 1
+    return {k for k, n in counts.items() if n > 1}
+
+
+def parse_header(header: str, keep_piped: Optional[set[str]] = None) -> dict:
+    """Auto-detect header format and return extracted fields.
+
+    ``keep_piped`` lists accessions whose ``ACC|text`` headers must NOT be
+    read as ``ACC`` (see :func:`_colliding_piped_accessions`).
+    """
     h = header.lstrip(">").strip()
 
     # UniProt
@@ -204,6 +242,17 @@ def parse_header(header: str) -> dict:
         result = _parse_uniprot_header(h)
         if result:
             return result
+
+    # "ACC|text": read the accession on its own. Left whole, "ACC|text"
+    # became the record's accession, and NCBI answered a lookup of it with
+    # nothing — or with an unrelated record (a hantavirus segment came back
+    # as zebrafish). The header itself is kept verbatim by the caller.
+    piped = _PIPED_ACCESSION_RE.match(h)
+    if piped and keep_piped and piped.group("accession") in keep_piped:
+        piped = None
+    if piped:
+        # (the trailing space keeps a bare "ACC|" recognisable below)
+        h = f"{piped.group('accession')} {piped.group('rest').strip()}"
 
     # NCBI Virus — detect by presence of virus-like bracket patterns or accession pattern
     accession_match = re.match(r"^([A-Z_]+[\d_]+(?:\.\d+)?)\s", h)
@@ -243,6 +292,21 @@ def read_fasta(
     path = Path(path)
     current_header: Optional[str] = None
     current_lines: list[str] = []
+    keep_piped = _colliding_piped_accessions(path)
+    if keep_piped:
+        import sys
+        shown = sorted(keep_piped)
+        print(
+            f"[load] {path.name}: {len(shown)} accession(s) head more than "
+            f"one record as ACCESSION|text ({', '.join(shown[:5])}"
+            f"{' …' if len(shown) > 5 else ''}). Those records keep their "
+            f"whole header id so they stay distinct; database lookups need "
+            f"a plain accession, so they are treated as records without "
+            f"one. If they are different records, give each its own "
+            f"accession; if they are pieces of one record, supply the "
+            f"whole record.",
+            file=sys.stderr,
+        )
 
     def _emit(header: str, lines: list[str]) -> Sequence:
         # Strip whitespace and alignment characters: '-'/'.' gaps and '*'
@@ -252,7 +316,7 @@ def read_fasta(
         seq_str = "".join(lines).upper()
         for ch in (" ", "\r", "-", ".", "*"):
             seq_str = seq_str.replace(ch, "")
-        fields = parse_header(header)
+        fields = parse_header(header, keep_piped)
         seq_type = detect_seq_type(seq_str)
         seq = Sequence(
             id=fields.get("accession") or header.split()[0].lstrip(">"),

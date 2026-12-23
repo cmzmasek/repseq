@@ -871,6 +871,22 @@ phylo:
     # reassortment / recombination signal. Needs >= 2 trees to compare.
     # Set false to skip the table.
     incongruence: true
+    # Pairwise RF table for the POLYPROTEIN PEPTIDE trees, written as
+    # {prefix}_peptide_incongruence.tsv inside {prefix}_polyprotein/.
+    # OFF by default, and deliberately a SEPARATE file: `incongruence`
+    # above compares whole-genome markers (different genes across a
+    # genome), and the mature peptides of one polyprotein answer a
+    # different question, so folding them in would change that table's
+    # meaning for every existing config.
+    #
+    # Turn this on when the genome IS a single ORF -- picornaviruses,
+    # flaviviruses and other polyprotein viruses. There the mature
+    # peptides ARE the genes, so peptide-vs-peptide and peptide-vs-genome
+    # incongruence is exactly the recombination signal, and without this
+    # table it has to be recomputed by hand after every run. Includes the
+    # --phylo whole-genome tree, the whole-polyprotein tree and the
+    # codon tree (phylo.codon_tree) as extra rows when they exist.
+    peptide_incongruence: false
     # MAFFT options for the per-protein (single-gene) alignments.
     # Default is empty -> MAFFT --auto (fast, size-adaptive), same as the
     # whole-genome tree. For a high-accuracy publication run, set this to
@@ -904,6 +920,61 @@ phylo:
       enabled: false
       mode: automated1
       extra_args: []
+  # Codon-aware nucleotide tree. NON-SEGMENTED runs only -- the segmented
+  # side already gets per-segment NT trees from --per-segment-phylo.
+  # Trigger with --codon-phylo or enabled: true here.
+  #
+  # Needs --phylo, because it builds no alignment of its own: it
+  # BACK-TRANSLATES the protein alignment --phylo produced, one codon per
+  # aligned residue. Aligning the genomes with MAFFT instead would scatter
+  # gaps out of frame and pull in the UTRs, which have their own history;
+  # back-translation keeps the frame by construction and makes the
+  # nucleotide and protein trees share columns, so the two differ only in
+  # substitution signal. That is what makes "does the nucleotide tree agree
+  # with the protein tree" a real question rather than a comparison of two
+  # different alignments.
+  #
+  # The coding sequence is DERIVED from each representative's own genome
+  # (translate it in each reading frame, then match the stored GenBank
+  # translation back onto it), because the cached records hold only the
+  # amino-acid translation and no CDS coordinates. Every representative's
+  # outcome -- frame, offset, identity, ambiguous codons -- is written to
+  # {prefix}_codon_backtranslation.tsv. A record no reading frame explains
+  # is reported there and left out of the tree, never patched.
+  #
+  # Outputs: {prefix}_codon_tree.{xml,pdf,png,nwk}, {prefix}_codon_msa.fasta,
+  # {prefix}_cds_nt.fasta and the audit TSV above.
+  codon_tree:
+    enabled: false
+    # codon_position: three charsets (1-N\3, 2-N\3, 3-N\3) so IQ-TREE fits
+    # one model per codon position. That doubles as the cheapest saturation
+    # check available: a third position coming back with a far higher rate
+    # and a much longer subtree means the synonymous signal is saturated at
+    # this depth, and the tree should then be read as a within-species
+    # instrument only. none: a single model over all columns.
+    partition: codon_position
+    # Optional pinned substitution model per codon position, keyed
+    # pos1 / pos2 / pos3, e.g. {pos1: GTR+G, pos2: GTR+G, pos3: GTR+G}.
+    # Pin ALL THREE or none: IQ-TREE cannot mix pinned models with
+    # per-partition ModelFinder in one charpartition, so a partial pin is
+    # dropped with a warning and all three fall back to ModelFinder. Do NOT
+    # put MFP here -- it is a model-selection strategy, and IQ-TREE reads a
+    # name in a charpartition as a filename. Leave empty for ModelFinder.
+    models: {}
+    # Amino-acid identity required between a representative's stored
+    # translation and the translation of the CDS located on its genome.
+    # 1.0 (exact) by default: on an unspliced single-ORF genome, anything
+    # less means a frameshift annotation, an RNA-editing event or a
+    # genome/translation mismatch -- all better seen in the audit table than
+    # averaged into a tree. Positions where either side is X/B/Z/J are left
+    # out of the comparison, so one ambiguous codon never costs a record.
+    min_aa_identity: 1.0
+    # Also search the reverse complement for the CDS. Off by default: most
+    # viral genomes are deposited in mRNA sense, where searching the reverse
+    # strand can only invent spurious matches. Turn it on for a marker
+    # encoded on the complementary strand (ambisense genomes); the
+    # back-translation table names the records this would recover.
+    allow_reverse_complement: false
   # Pre-cluster overview tree: a rough single-pass FastTree over EVERY
   # post-QC sequence (one leaf per CONCAT isolate in segmented mode), built
   # BEFORE clustering, so you can see where the elected representatives land in
@@ -1073,3 +1144,65 @@ overrides:
     # ids_file: path to a file with one accession/id per line ('#' comments
     # and blank lines ignored), unioned with the inline `ids` above.
     ids_file: null
+  # partial_records: named partial-GENE records — an N-gene amplicon, an
+  # nsp12 fragment — that must appear in the panel AND as a leaf in the tree
+  # of the gene they span. The HMM tier is built to reject short matches, so
+  # a fragment normally never reaches a tree even when its score is
+  # unambiguous; this relaxes that gating for the LISTED records only. Every
+  # other record gates exactly as before, so adding a partial record cannot
+  # change which CDS any complete genome contributes. It CAN change selection
+  # slightly: the listed records join the pool that is clustered, which may
+  # move a borderline sequence into or out of a cluster.
+  #
+  # Listing a record here ALSO implies, because a partial record fails
+  # these by construction:
+  #   * protection against the length filters (qc.genome_length_filter, and
+  #     the per-segment length bounds of a segmented run);
+  #   * protection against the annotation-keyword filter, whose default
+  #     keywords ("partial", "fragment") describe exactly these records;
+  #   * a waiver of both marker-quality checks (a spec's length_aa range and
+  #     qc.marker_completeness.require_met_start), for cluster markers and
+  #     extra_protein picks alike.
+  # Every other QC step still applies to it. In a segmented run an isolate is
+  # treated as a fragment only in the trees built from its partial segment.
+  # Nothing is hidden: such a leaf is prefixed "[partial] ", carries a
+  # repseq:partial_match property, and is listed in
+  # {prefix}_partial_records.tsv — including listed ids that did NOT end up
+  # in a tree, with the reason. Partial leaves are left OUT of
+  # {prefix}_msa_conservation.tsv and {prefix}_monophyly.tsv: a mostly-gap row
+  # distorts per-column conservation, and a record present in only one marker
+  # tree can fake a `single_marker_break`. The incongruence table needs no
+  # special handling (it compares each pair's SHARED taxa).
+  #
+  # Fragments do not join the main MAFFT run. The full-length members are
+  # aligned first, then fragments are fitted onto that fixed alignment with
+  # `mafft --addfragments --keeplength`, so the full-length rows stay
+  # identical between runs and any topology change is attributable to the new
+  # leaves alone. Tree inference itself is unconstrained.
+  #
+  # Own dedicated id list (NOT the shared `ids` above); listing the same id
+  # here and under overrides.exclude is a hard error.
+  partial_records:
+    ids: []
+    # ids_file: one accession/id per line ('#' comments and blank lines
+    # ignored), unioned with the inline `ids` above.
+    ids_file: null
+    # min_coverage: replaces hmm.relative_length_cutoff for these records —
+    # the fraction of the HMM MODEL a hit must span. The score gate (GA or
+    # default_evalue) still applies unchanged, so a weak match is still
+    # rejected; only shortness is forgiven. Choose it from the data: scan the
+    # fragments and set it just below the coverage they actually reach.
+    min_coverage: 0.15
+    # allow_partial_architecture: accept a multidomain token ("A--B--C") when
+    # only SOME of its named HMMs are present. The N->C order and
+    # forward-progression rules still apply to the domains that ARE there, so
+    # a scrambled or self-contained match is still rejected. Needed for a
+    # fragment that spans one domain of a multidomain marker (an nsp12
+    # fragment carries RdRP_1 but not CoV_RPol_N).
+    allow_partial_architecture: true
+    # min_peptides_hit: replaces a polyprotein spec's own min_peptides_hit
+    # (the parent-CDS identification floor) for these records. A fragment of
+    # a polyprotein carries only one or two of the declared peptides, so the
+    # spec's floor would reject it as the parent CDS before any peptide could
+    # be cut from it.
+    min_peptides_hit: 1

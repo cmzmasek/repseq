@@ -1,6 +1,8 @@
 """FASTA parsing and header detection."""
 from __future__ import annotations
 
+import pytest
+
 from pathlib import Path
 
 from repseq.io.fasta import (
@@ -191,3 +193,49 @@ def test_write_fasta_then_read_back(tmp_path: Path, make_seq):
     # Re-reading should produce a single sequence with the original content
     [back] = list(read_fasta(out))
     assert back.sequence == s.sequence
+
+
+@pytest.mark.parametrize("header, accession, source", [
+    # An accession glued to its description by a pipe is read on its own:
+    # left whole, NCBI was asked for "NC_078003.1|Northway".
+    ("NC_078003.1|Northway virus segment L", "NC_078003.1", SequenceSource.NCBI_VIRUS),
+    ("MW626064.1|Influenza A virus", "MW626064.1", SequenceSource.NCBI),
+    ("NC_078003.1|", "NC_078003.1", SequenceSource.NCBI_VIRUS),
+    # Not database accessions: a user's own piped ids must stay distinct.
+    ("SAMPLE1|a", "SAMPLE1|a", SequenceSource.UNKNOWN),
+    ("SAMPLE1|b", "SAMPLE1|b", SequenceSource.UNKNOWN),
+    ("gi|123|gb|MW626064.1| foo", "gi|123|gb|MW626064.1|", SequenceSource.UNKNOWN),
+])
+def test_parse_header_accession_glued_by_a_pipe(header, accession, source):
+    fields = parse_header(header)
+    assert fields["accession"] == accession
+    assert fields["source"] == source
+    assert "|" not in fields["description"] or source == SequenceSource.UNKNOWN
+
+
+def test_piped_accession_shared_by_two_records_keeps_the_whole_id(tmp_path, capsys):
+    """Reading ACC|text as ACC must never give two records one id: the text
+    after the pipe is then what tells them apart (pieces of one genome, or a
+    user's own ids that merely look like an accession)."""
+    fa = tmp_path / "x.fasta"
+    fa.write_text(
+        ">MN908947.3|S\nACGTACGTAC\n"
+        ">MN908947.3|N\nACGTACGTAA\n"
+        ">ID00012|a\nACGTACGTCC\n"
+        ">ID00012|b\nACGTACGTGG\n"
+        ">NC_078003.1|Northway virus segment L\nACGTACGTTT\n"
+    )
+    seqs = list(read_fasta(fa))
+    ids = [s.id for s in seqs]
+    assert len(set(ids)) == 5
+    assert ids[:4] == ["MN908947.3|S", "MN908947.3|N", "ID00012|a", "ID00012|b"]
+    # The one that collides with nothing is still read as its accession.
+    assert ids[4] == "NC_078003.1" and seqs[4].accession == "NC_078003.1"
+    err = capsys.readouterr().err
+    assert "MN908947.3" in err and "ID00012" in err and "NC_078003.1" not in err
+
+
+def test_piped_accession_colliding_with_a_plain_header_keeps_the_whole_id(tmp_path):
+    fa = tmp_path / "x.fasta"
+    fa.write_text(">MW626064.1 full record\nACGTACGT\n>MW626064.1|frag\nACGTAC\n")
+    assert [s.id for s in read_fasta(fa)] == ["MW626064.1", "MW626064.1|frag"]

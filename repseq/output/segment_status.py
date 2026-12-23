@@ -37,7 +37,7 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from .flags import _read_tsv, _short_tree
+from .flags import _read_tsv, _short_tree, is_marker_tree
 from ..phylo.monophyly import group_sort_index
 
 logger = logging.getLogger(__name__)
@@ -58,6 +58,12 @@ def write_segment_status_matrix(out_dir: Path, prefix: str) -> Optional[Path]:
     # (rank, taxon) -> {tree_relpath: status_row}
     by_taxon: dict[tuple[str, str], dict[str, dict]] = {}
     for r in rows:
+        # Genome tree + marker trees only. The codon tree is the genome
+        # tree's gene at nucleotide level, not a marker: counted here, a
+        # break on it alone would read as `single_marker_break = codon`, and
+        # beside one real marker break it would blank the real call.
+        if r["tree"] != genome_file and not is_marker_tree(r["tree"], prefix):
+            continue
         by_taxon.setdefault((r["rank"], r["taxon"]), {})[r["tree"]] = r
 
     out_rows: list[dict] = []

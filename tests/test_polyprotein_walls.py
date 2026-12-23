@@ -149,7 +149,7 @@ def _fake_cov(totals_map, ns5_only=None):
     """Return a stand-in for _polyprotein_coverage_data_per_taxon: every taxon
     fully covered on all peptides, except taxa in ``ns5_only`` which get only
     the last peptide (NS5) — the mistuned-clade shape."""
-    def _inner(seqs, spec, rank, overlap_tolerance):
+    def _inner(seqs, spec, rank, overlap_tolerance, cfg=None):
         n = len(spec.peptides)
         totals = dict(totals_map)
         lengths = {}

@@ -154,6 +154,7 @@ def _parse_tree(
         else:
             idx = len(leaf_taxa)
             taxa: dict[str, str] = {}
+            is_partial = False
             for prop in elem.findall(f"{_PXNS}property"):
                 ref = prop.get("ref", "")
                 if ref.startswith("repseq:"):
@@ -161,8 +162,22 @@ def _parse_tree(
                     text = (prop.text or "").strip()
                     if seen_properties is not None:
                         seen_properties.add(rank)
+                    if rank == "partial_match" and text == "true":
+                        is_partial = True
                     if (rank in _RANK_SET or rank in extra_keys) and text:
                         taxa[rank] = text
+            # A partial-gene record (overrides.partial_records) is placed
+            # from a fraction of the gene and is present in only the one or
+            # two trees that fraction covers. Left in, it would be a leaf
+            # with real taxon labels that the OTHER marker trees do not
+            # contain — the shape that reads as `single_marker_break` in
+            # {prefix}_segment_status_matrix.tsv, i.e. a reassortment signal
+            # manufactured by a sampling artefact. Dropping its labels makes
+            # it unlabelled at every rank, and the tests below already treat
+            # an unlabelled leaf as absent for that rank rather than as
+            # foreign, so it neither forms nor breaks a group.
+            if is_partial:
+                taxa = {}
             leaf_taxa.append(taxa)
             node.leaves = frozenset({idx})
         return node

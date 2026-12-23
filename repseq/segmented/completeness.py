@@ -538,6 +538,19 @@ def segment_length_filter(
             bounds = segment_lengths.get(seg_name)
             if not bounds:
                 continue
+            if getattr(seq, "partial_record", False):
+                # A listed partial-gene record is short by construction;
+                # listing it waives the length checks (the same waiver the
+                # non-segmented genome-length filter applies).
+                if not (bounds.get("min") is None or seq.length >= bounds["min"]) \
+                        or not (bounds.get("max") is None
+                                or seq.length <= bounds["max"]):
+                    report.add_protected(
+                        seq.id, "length",
+                        f"segment_length:{seg_name}:{seq.length}",
+                        via="partial_records",
+                    )
+                continue
             mn = bounds.get("min")
             mx = bounds.get("max")
             if mn is not None and seq.length < mn:
@@ -734,6 +747,7 @@ def build_concatenated_sequences(
                             report.add_protected(
                                 seg.id, "marker_quality",
                                 _format_failure_reason(failure),
+                                via=policy.kept_by(segs, "marker_quality"),
                             )
                         failure = None
                 if marker is None:

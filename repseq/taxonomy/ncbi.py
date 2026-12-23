@@ -21,6 +21,24 @@ _SOURCE = "ncbi_taxonomy"
 _SOURCE_NUCCORE = "ncbi_nuccore"
 _SOURCE_PROTEINS = "ncbi_proteins"
 _SOURCE_NUC_SEQ = "ncbi_nuc_seq"
+
+#: Lookup-failure text for an accession a successful batch did not return.
+_OMITTED_BY_NCBI = "NCBI's reply did not include this record"
+
+
+def _summary_is_for(rec: dict, accession: str) -> bool:
+    """Is this esummary record the one that was asked for?
+
+    Compared without version and case. A summary that names no accession
+    at all cannot be judged and is accepted.
+    """
+    named = [
+        str(rec[k]) for k in ("accessionversion", "caption") if rec.get(k)
+    ]
+    if not named:
+        return True
+    want = str(accession).split(".")[0].strip().lower()
+    return any(n.split(".")[0].strip().lower() == want for n in named)
 _GENBANK_BATCH_SIZE = 200
 _NOT_FOUND: dict = {"_not_found": True}
 
@@ -189,6 +207,20 @@ class NCBITaxonomy:
             rec = summary.get("result", {}).get(ids[0], {})
             if not rec:
                 self._cache.set(_SOURCE_NUCCORE, accession, _NOT_FOUND)
+                return None
+
+            if not _summary_is_for(rec, accession):
+                # esearch is a text search: a malformed id can match some
+                # OTHER record, and its organism would be stored as this
+                # one's. Not an answer about this accession, so not cached.
+                got = rec.get("accessionversion") or rec.get("caption")
+                reason = http.record_failure(
+                    http.STAGE_METADATA, accession,
+                    f"NCBI returned a different record ({got})",
+                )
+                logger.warning(
+                    "Metadata lookup for %s failed: %s", accession, reason,
+                )
                 return None
 
             taxid = rec.get("taxid")
@@ -480,11 +512,23 @@ class NCBITaxonomy:
                 continue
 
             for acc in chunk:
-                # This batch got through, so an earlier failed attempt for
-                # the same accession (the fetch runs at several pipeline
-                # steps) no longer describes it.
+                # A record that came back clears an earlier failed attempt
+                # for the same accession (the fetch runs at several
+                # pipeline steps).
+                rec = fetched.get(acc)
+                if rec is None:
+                    # NCBI answered the batch but left this accession out.
+                    # That is not "a record with no proteins": the id may
+                    # be malformed or withdrawn, or the reply cut short.
+                    # Not cached (so it is asked again), and on record, so
+                    # the record is reported as not retrieved rather than
+                    # as un-annotated.
+                    http.record_failure(
+                        http.STAGE_RECORD, acc, _OMITTED_BY_NCBI,
+                    )
+                    results[acc] = {"proteins": [], "source": None}
+                    continue
                 http.clear_failure(http.STAGE_RECORD, acc)
-                rec = fetched.get(acc, {"proteins": [], "source": None})
                 self._cache.set(_SOURCE_PROTEINS, acc, rec)
                 results[acc] = rec
 
@@ -501,7 +545,9 @@ class NCBITaxonomy:
 
         Records from NCBI carry version suffixes (e.g. ``MW626064.1``); we
         match each parsed record back to the caller's accession with and
-        without the version.
+        without the version. An accession NCBI's reply does not contain is
+        ABSENT from the returned mapping — the caller decides what that
+        means; it must not be mistaken for a record with no CDS.
         """
         from Bio import SeqIO
 
@@ -557,10 +603,9 @@ class NCBITaxonomy:
             if acc in by_acc_full:
                 results[acc] = by_acc_full[acc]
             else:
-                results[acc] = by_acc_no_version.get(
-                    acc.split(".")[0],
-                    {"proteins": [], "source": None},
-                )
+                rec = by_acc_no_version.get(acc.split(".")[0])
+                if rec is not None:
+                    results[acc] = rec
         return results
 
 

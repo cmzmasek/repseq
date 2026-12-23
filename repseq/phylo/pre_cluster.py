@@ -66,6 +66,7 @@ from typing import Any, Optional
 from Bio import Phylo
 
 from ..models import Sequence, SequenceType
+from ..overrides import record_is_partial
 from .coloring import build_color_scheme
 from .fasttree import FastTreeError, run_fasttree
 from .mafft import MafftError, run_mafft
@@ -221,8 +222,16 @@ def run_pre_cluster_phylogeny(
     # human-readable label lands in the phyloXML <name> via the
     # writer's existing label-formatting path. We pass [repr] prefixes
     # so reps stand out at a glance in the XML.
+    # Listed partial-gene records are marked here exactly as in every other
+    # tree: `[partial] ` on the name (after `[repr] ` when both apply) and
+    # the repseq:partial_match property, which is also what keeps them out
+    # of the monophyly sweep. Unlike the other trees, this rough overview
+    # aligns them JOINTLY with the full-length pool (one fast MAFFT pass, no
+    # backbone to protect: the alignment is not kept and is never trimmed).
+    partial_ids = {seq.id for seq in sequences if record_is_partial(seq)}
     label_prefix_by_id = {
         seq.id: ("[repr] " if seq.id in rep_ids else "")
+        + ("[partial] " if seq.id in partial_ids else "")
         for seq in sequences
     }
 
@@ -347,6 +356,7 @@ def run_pre_cluster_phylogeny(
             domain_architecture=False,
             label_prefix_by_id=label_prefix_by_id,
             representative_ids=rep_ids,
+            partial_ids=partial_ids or None,
             basis_role="pre_cluster",
         )
     except Exception as exc:

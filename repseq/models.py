@@ -57,7 +57,11 @@ RESERVED_LABEL_KEYS: frozenset[str] = frozenset(
     + ("host", "subtype", "collection_date", "country")
     # phyloXML-only leaf properties.
     + ("strain", "isolate_id", "year", "is_representative",
-       "nuc_acc", "protein_acc", "protein_names")
+       "nuc_acc", "protein_acc", "protein_names",
+       # Partial-gene flag (overrides.partial_records) — a leaf property
+       # and a protein-FASTA tag, so a custom field of the same name would
+       # shadow the real one on both surfaces.
+       "partial_match")
 )
 
 
@@ -194,6 +198,18 @@ class Sequence:
     # named after whatever field was passed would break that
     # (``{prefix}_group_assignments.tsv`` carries it instead).
     group_labels: Optional[dict[str, str]] = None
+
+    # True for a record listed under ``overrides.partial_records``: a
+    # partial-GENE record admitted on relaxed HMM gating. Stamped once, by
+    # ``cli._mark_partial_records``, right after the overrides are resolved,
+    # so every writer can ask "is this leaf a fragment?" without re-reading
+    # the policy or being handed the config. Emitted as a
+    # ``[partial_match=true]`` protein-FASTA tag and a
+    # ``repseq:partial_match`` leaf property, and it is why such a record is
+    # left out of the conservation and monophyly sweeps. Set on a segmented
+    # CONCAT and on each of its ``concat_segments``, like ``group_labels``,
+    # because the protein-FASTA writer receives the SEGMENT record.
+    partial_record: bool = False
 
     # QC state
     qc_passed: bool = True
@@ -478,10 +494,18 @@ class QCReport:
     def add_removed(self, seq_id: str, reason: str) -> None:
         self.details.append({"id": seq_id, "reason": reason})
 
-    def add_protected(self, seq_id: str, stage: str, would_be_reason: str) -> None:
-        """Record a sequence kept despite failing ``stage`` (override list)."""
+    def add_protected(self, seq_id: str, stage: str, would_be_reason: str,
+                      via: str = "protect_qc") -> None:
+        """Record a sequence kept despite failing ``stage``.
+
+        ``via`` names the setting that kept it: ``protect_qc`` (the
+        force-keep list) or ``partial_records`` (the waiver that comes with
+        listing a partial-gene record). The reports must not credit one for
+        the other.
+        """
         self.protected.append(
-            {"id": seq_id, "stage": stage, "reason": would_be_reason}
+            {"id": seq_id, "stage": stage, "reason": would_be_reason,
+             "via": via}
         )
 
     # ------------------------------------------------------------------

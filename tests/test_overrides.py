@@ -185,7 +185,8 @@ def test_ambiguous_filter_protects_listed_sequence():
     assert sorted(s.id for s in kept) == ["A", "B"]
     assert report.removed_ambiguous == 0
     assert report.protected == [
-        {"id": "B", "stage": "ambiguous", "reason": "ambiguous_fraction:1.000>0.05"}
+        {"id": "B", "stage": "ambiguous",
+         "reason": "ambiguous_fraction:1.000>0.05", "via": "protect_qc"}
     ]
 
 
@@ -516,9 +517,9 @@ def test_write_overrides_tsv_writes_rows(tmp_path):
     path = tmp_path / "x_overrides.tsv"
     assert write_overrides_tsv(report, path) is True
     lines = path.read_text().splitlines()
-    assert lines[0] == "id\tstage\twould_be_reason"
-    assert lines[1] == "B\tambiguous\tambiguous_fraction:1.000>0.05"
-    assert lines[2] == "B\thmm\thmm_failed:S:Foo"
+    assert lines[0] == "id\tstage\twould_be_reason\tkept_by"
+    assert lines[1] == "B\tambiguous\tambiguous_fraction:1.000>0.05\tprotect_qc"
+    assert lines[2] == "B\thmm\thmm_failed:S:Foo\tprotect_qc"
 
 
 # ---------------------------------------------------------------------------

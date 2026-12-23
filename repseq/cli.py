@@ -201,6 +201,31 @@ def _shared_options(fn):
         ),
     )(fn)
     fn = click.option(
+        "--codon-phylo/--no-codon-phylo", "codon_phylo", default=None,
+        help=(
+            "Build a CODON-AWARE nucleotide tree of the representatives "
+            "({prefix}_codon_tree.xml), in addition to the amino-acid tree "
+            "from --phylo. NON-SEGMENTED runs only; needs --phylo, because "
+            "it builds no alignment of its own, and needs that alignment to "
+            "be of ONE protein per representative (it is skipped, with the "
+            "reason, when --phylo built a multi-marker supermatrix or a "
+            "nucleotide alignment). Instead of aligning the "
+            "genomes — which would scatter gaps out of frame and pull in the "
+            "UTRs — it back-translates the protein alignment one codon per "
+            "aligned residue, so the nucleotide tree rests on the protein "
+            "alignment and not on a second one. That makes "
+            "\"does the nucleotide tree agree with the protein tree\" a real "
+            "question instead of a comparison of two different alignments. "
+            "IQ-TREE fits one model per codon position, which also tells you "
+            "whether synonymous sites are saturated at this depth. Each "
+            "representative's coding sequence is located on its own genome "
+            "and the outcome recorded in "
+            "{prefix}_codon_backtranslation.tsv; a record no reading frame "
+            "explains is reported there and left out of the tree. Overrides "
+            "phylo.codon_tree.enabled in the YAML."
+        ),
+    )(fn)
+    fn = click.option(
         "--newick/--no-newick", "newick", default=None,
         help=(
             "Keep the plain-text Newick (*_tree.nwk) for every tree built "
@@ -373,13 +398,41 @@ def _shared_options(fn):
             "(--pin-ids) — that contradiction is a hard error."
         ),
     )(fn)
+    fn = click.option(
+        "--partial-ids", "partial_ids", default=None,
+        help=(
+            "Path to a file of accessions / ids that are PARTIAL-GENE records "
+            "(one per line; '#' comments and blank lines ignored) — an N-gene "
+            "amplicon, an nsp12 fragment — that must still appear in the "
+            "panel and in the tree of the gene they span. The HMM tier "
+            "rejects a fragment on coverage, not on score, so these records "
+            "are gated at overrides.partial_records.min_coverage (default "
+            "0.15 of the profile) instead of hmm.relative_length_cutoff, and "
+            "may satisfy a multidomain marker with only part of its "
+            "architecture. The score requirement is unchanged, so only "
+            "shortness is forgiven, and EVERY OTHER record is gated exactly "
+            "as without this flag. Listing a record also waives the "
+            "length filter, the annotation-keyword filter and both "
+            "marker-quality checks for it, since a fragment fails these by "
+            "construction; every other QC step still applies. Such records "
+            "are aligned onto the full-length alignment with 'mafft "
+            "--addfragments --keeplength', their leaves are prefixed "
+            "'[partial] ', and they are left out of the conservation and "
+            "monophyly summaries. Outcomes are listed in "
+            "{prefix}_partial_records.tsv. Unioned with "
+            "overrides.partial_records.ids / ids_file in the config. "
+            "Matching is by accession / id, case- and version-insensitive. "
+            "An id listed here may not also be excluded (--exclude-ids)."
+        ),
+    )(fn)
     return fn
 
 
 def _load_and_validate(config_path, output_dir, prefix, threads, seed,
                        alphabet_for_clustering=None, concatenate_markers=None,
                        fast=False, verbose=False, protect_ids=None,
-                       pin_ids=None, exclude_ids=None, newick=None, pdf=None,
+                       pin_ids=None, exclude_ids=None, partial_ids=None, newick=None, pdf=None,
+                       codon_phylo=None,
                        annotate_table=None, annotate_field=()) -> dict:
     cfg = load_config(config_path)
     if output_dir:
@@ -398,6 +451,9 @@ def _load_and_validate(config_path, output_dir, prefix, threads, seed,
         cfg.setdefault("phylo", {})["newick"] = bool(newick)
     if pdf is not None:
         cfg.setdefault("phylo", {})["pdf"] = bool(pdf)
+    if codon_phylo is not None:
+        cfg.setdefault("phylo", {}).setdefault("codon_tree", {})["enabled"] = \
+            bool(codon_phylo)
     # Stash --verbose on the cfg so the MAFFT / IQ-TREE / FastTree
     # wrappers can read it via cfg.get("verbose", False) without having
     # to thread an extra arg through every call site.
@@ -412,6 +468,7 @@ def _load_and_validate(config_path, output_dir, prefix, threads, seed,
     # --exclude-ids merges into the dedicated overrides.exclude block (not
     # the shared keep/pin id list) and flips overrides.exclude.enabled on.
     _merge_exclude_id_file(cfg, exclude_ids)
+    _merge_partial_id_file(cfg, partial_ids)
     # --annotate-table / --annotate-field: an explicit request on the command
     # line replaces the table the config named and unions the field list, the
     # same shape as the override id flags above.
@@ -498,6 +555,35 @@ def _merge_exclude_id_file(cfg: dict, path) -> None:
     ex["enabled"] = True
 
 
+def _merge_partial_id_file(cfg: dict, path) -> None:
+    """Union an id file from ``--partial-ids`` into
+    ``overrides.partial_records.ids``.
+
+    Mirrors :func:`_merge_exclude_id_file`, but the partial-records block has
+    no ``enabled`` flag: a non-empty list IS the switch, so there is no way
+    to list ids that silently do nothing. No-op when ``path`` is falsy;
+    friendly exit on a missing file.
+    """
+    if not path:
+        return
+    from pathlib import Path as _Path
+
+    if not _Path(path).expanduser().is_file():
+        click.echo(
+            f"[error] --partial-ids file not found: {path}. Provide a "
+            f"readable file with one accession/id per line.",
+            err=True,
+        )
+        sys.exit(1)
+    from .overrides import load_ids_file
+
+    ov = cfg.setdefault("overrides", {})
+    pr = ov.setdefault("partial_records", {})
+    pr["ids"] = list(pr.get("ids") or []) + load_ids_file(
+        str(_Path(path).expanduser())
+    )
+
+
 def _resolve_overrides(cfg: dict) -> None:
     """Resolve the overrides id list once and cache it on the cfg.
 
@@ -547,6 +633,25 @@ def _resolve_overrides(cfg: dict) -> None:
         ex = {**ex, "ids_file": str(_Path(ex_path).expanduser())}
     exclude_ids = resolve_ids(ex) if exclude_enabled else frozenset()
     exclude_raw_ids = resolve_raw_ids(ex) if exclude_enabled else ()
+    # Partial-gene records — own dedicated id list + file, same friendly
+    # missing-file error. No `enabled` flag: a non-empty list IS the switch
+    # (an empty one relaxes nothing, so a flag would only add a way to list
+    # ids that silently do nothing).
+    pr = dict(ov.get("partial_records") or {})
+    pr_path = pr.get("ids_file")
+    if pr_path:
+        from pathlib import Path as _Path
+
+        if not _Path(pr_path).expanduser().is_file():
+            click.echo(
+                f"[config error] overrides.partial_records.ids_file not "
+                f"found: {pr_path}. Provide a readable file (one "
+                f"accession/id per line) or remove the key.",
+                err=True,
+            )
+            sys.exit(1)
+        pr = {**pr, "ids_file": str(_Path(pr_path).expanduser())}
+    partial_ids = resolve_ids(pr)
     cfg["_overrides_runtime"] = {
         "ids": ids,
         "stages": stages,
@@ -555,7 +660,24 @@ def _resolve_overrides(cfg: dict) -> None:
         "raw_ids": resolve_raw_ids(ov),
         "exclude_ids": exclude_ids,
         "exclude_raw_ids": exclude_raw_ids,
+        "partial_ids": partial_ids,
+        "partial_raw_ids": resolve_raw_ids(pr),
+        "partial_min_coverage": float(pr.get("min_coverage", 0.15)),
+        "partial_allow_architecture": bool(
+            pr.get("allow_partial_architecture", True)
+        ),
+        "partial_min_peptides_hit": int(pr.get("min_peptides_hit", 1)),
     }
+    if partial_ids:
+        click.echo(
+            f"[overrides] partial-gene records: "
+            f"{len(resolve_raw_ids(pr))} id(s) listed — HMM coverage "
+            f"relaxed to {float(pr.get('min_coverage', 0.15)):.2f} for them, "
+            f"length, annotation-keyword and marker-quality checks waived. "
+            f"Their leaves "
+            f"are prefixed '[partial] '; see {{prefix}}_partial_records.tsv.",
+            err=True,
+        )
     if exclude_enabled and not exclude_ids:
         click.echo(
             "[overrides] overrides.exclude is enabled but no "
@@ -725,6 +847,73 @@ def _load_sequences(input_paths: tuple[str, ...], source_override: str = "auto")
     if override:
         click.echo(f"Source override: {source_override}")
     return sequences
+
+
+def _mark_partial_records(sequences, cfg):
+    """Stamp ``Sequence.partial_record`` on the listed partial-gene records.
+
+    Runs right after the exclusions, before any lookup or QC, so every later
+    stage — the QC waivers, the writers' ``[partial_match=true]`` tag, the
+    tree's ``[partial] `` prefix, the conservation / monophyly exclusions —
+    reads one boolean on the record instead of each re-deriving it from the
+    policy. Warns about listed ids that matched no input record, the same way
+    the blocklist does: a mistyped accession would otherwise be
+    indistinguishable from a record that simply failed QC.
+
+    No-op when ``overrides.partial_records.ids`` is empty.
+    """
+    from .overrides import PartialRecordPolicy
+
+    policy = PartialRecordPolicy.from_cfg(cfg)
+    if not policy.enabled:
+        return sequences
+    matched: list[str] = []
+    for seq in sequences:
+        if policy.matches(seq):
+            seq.partial_record = True
+            matched.append(seq.id)
+    cfg["_partial_runtime"] = {
+        **(cfg.get("_partial_runtime") or {}),
+        "matched_ids": matched,
+        "listed": list(policy.raw_ids),
+        "min_coverage": policy.min_coverage,
+        "allow_partial_architecture": policy.allow_partial_architecture,
+        "min_peptides_hit": policy.min_peptides_hit,
+    }
+    click.echo(
+        f"[overrides] partial-gene records: {len(matched)} of "
+        f"{len(policy.raw_ids)} listed id(s) found in the input",
+        err=True,
+    )
+    if len(matched) < len(policy.raw_ids):
+        found = set()
+        for s in sequences:
+            if not s.partial_record:
+                continue
+            found.add(_norm_id_for_partial(s.id))
+            if s.accession:
+                found.add(_norm_id_for_partial(s.accession))
+        missing = [
+            r for r in policy.raw_ids if _norm_id_for_partial(r) not in found
+        ]
+        if missing:
+            click.echo(
+                f"[warning] overrides.partial_records lists id(s) not in the "
+                f"input: {', '.join(missing[:10])}"
+                f"{' …' if len(missing) > 10 else ''}. Check the accession, "
+                f"and that the record is in the input FASTA at all.",
+                err=True,
+            )
+    return sequences
+
+
+def _norm_id_for_partial(value):
+    """``overrides._norm_id`` with the version stripped — used only for the
+    listed-but-not-found warning."""
+    from .overrides import _norm_id, _strip_version
+
+    n = _norm_id(value)
+    return _strip_version(n) if n else n
 
 
 def _apply_exclusions(sequences, cfg):
@@ -1081,15 +1270,36 @@ def _run_hmm_scan(sequences, cfg, ncbi) -> None:
     # summary renderer) don't each re-apply the cutoffs in slightly
     # different ways.
     from .hmm.runner import passes_cutoffs as _pc
+    from .overrides import PartialRecordPolicy, record_is_partial
+
     use_ga = hmm_cfg.get("use_ga_when_available", True)
     default_ev = hmm_cfg.get("default_evalue", 1.0e-5)
     rel_len = hmm_cfg.get("relative_length_cutoff", 0.5)
+    # Listed partial-gene records gate at their own (looser) coverage and
+    # carry `partial_ok` on every hit, which is what lets a token be
+    # satisfied by a subset of its domains downstream. Applying the
+    # relaxation HERE keeps one `passing` flag per hit as the single source
+    # of truth — the reason this annotation step exists at all.
+    partial_policy = PartialRecordPolicy.from_cfg(cfg)
     n_with_hits = 0
     n_with_passing = 0
+    n_partial_records = 0
     for sid, (si, pi) in sid_to_loc.items():
-        hits = results.get(sid, [])
+        # A copy per CDS: an uncached scan hands the SAME hit dicts to every
+        # CDS with an identical translation, and the flags written below
+        # are per record. Shared, the last record processed decided for
+        # all of them — and differently on the next (cached) run.
+        hits = [dict(h) for h in results.get(sid, [])]
+        seq = sequences[si]
+        is_partial = record_is_partial(seq)
+        cutoff = partial_policy.min_coverage if is_partial else rel_len
+        allow_arch = is_partial and partial_policy.allow_partial_architecture
+        if is_partial and hits:
+            n_partial_records += 1
         for hit in hits:
-            hit["passing"] = _pc(hit, ga_cutoffs, default_ev, rel_len, use_ga)
+            hit["passing"] = _pc(hit, ga_cutoffs, default_ev, cutoff, use_ga)
+            if allow_arch:
+                hit["partial_ok"] = True
         sequences[si].proteins[pi]["hmm_hits"] = hits
         if hits:
             n_with_hits += 1
@@ -1102,6 +1312,15 @@ def _run_hmm_scan(sequences, cfg, ncbi) -> None:
         f"({n_with_passing} CDS with ≥1 passing hit, "
         f"{n_with_hits} with ≥1 raw hit) in {time.time() - t0:.1f}s"
     )
+    if n_partial_records:
+        click.echo(
+            f"[hmm] {n_partial_records} CDS on listed partial-gene records "
+            f"gated at coverage {partial_policy.min_coverage:.2f} instead of "
+            f"{rel_len:.2f}"
+            + (" (partial architectures accepted)"
+               if partial_policy.allow_partial_architecture else ""),
+            err=True,
+        )
     cfg["_hmm_runtime"] = {
         "active": True,
         "ga_cutoffs": ga_cutoffs,
@@ -1781,18 +2000,20 @@ def _run_marker_quality_qc_segmented(
                     (seg_name, miss[2], seq, miss[0])
                 )
 
-    if policy.enabled:
-        for key in list(failures):
-            segs = groups[key].sequences()
-            if policy.protects_any(segs, "marker_quality"):
-                reasons = _isolate_gate_reasons(
-                    groups, {key: failures.pop(key)}, "marker_quality",
-                    _MARKER_STAGE_ORDER,
+    # No `policy.enabled` guard: that is the protect_qc switch, and a listed
+    # partial record is waived here without it (protects_any covers both).
+    for key in list(failures):
+        segs = groups[key].sequences()
+        if policy.protects_any(segs, "marker_quality"):
+            reasons = _isolate_gate_reasons(
+                groups, {key: failures.pop(key)}, "marker_quality",
+                _MARKER_STAGE_ORDER,
+            )
+            via = policy.kept_by(segs, "marker_quality")
+            for seq in segs:
+                qc_report.add_protected(
+                    seq.id, "marker_quality", reasons[id(seq)], via=via,
                 )
-                for seq in segs:
-                    qc_report.add_protected(
-                        seq.id, "marker_quality", reasons[id(seq)]
-                    )
 
     if not failures:
         return sequences
@@ -2754,6 +2975,45 @@ def _write_output(result, qc_report, cfg, input_paths, complete_isolates, segmen
                 )
             except Exception as exc:
                 click.echo(f"[taxonomy-corrected copy skipped] {exc}", err=True)
+    # Set only when a codon tree was really written, so the Methods prose
+    # cannot claim a tree that was skipped or soft-failed.
+    codon_ran = False
+    # Codon-aware nucleotide tree. Runs here, directly after the whole-genome
+    # tree and before every later phylo step, for two reasons: it reads the
+    # protein MSA --phylo just wrote, and the steps below (peptide
+    # incongruence, the MSA conservation sweep, the monophyly sweep) pick up
+    # trees and alignments already on disk, so building it now gets it into
+    # all of them for free.
+    if ((cfg.get("phylo", {}) or {}).get("codon_tree") or {}).get("enabled"):
+        out_dir = Path(cfg["output"]["dir"])
+        prefix = cfg["output"].get("prefix", "repseq")
+        if bool((cfg.get("segmented", {}) or {}).get("enabled")):
+            click.echo(
+                "[codon tree skipped] segmented run — use --per-segment-phylo "
+                "for per-segment nucleotide trees",
+                err=True,
+            )
+        elif not phylo:
+            click.echo(
+                "[codon tree skipped] needs --phylo: it back-translates the "
+                "protein alignment that step builds, rather than aligning "
+                "nucleotides itself",
+                err=True,
+            )
+        else:
+            try:
+                from .phylo.codon_tree import (
+                    CodonTreeError, run_codon_phylogeny,
+                )
+                ct_files = run_codon_phylogeny(
+                    result.representatives, cfg, out_dir, prefix,
+                )
+                out_files.extend(ct_files)
+                codon_ran = True
+            except CodonTreeError as exc:
+                click.echo(f"[codon tree skipped] {exc}", err=True)
+            except Exception as exc:
+                click.echo(f"[codon tree failed] {exc}", err=True)
     if per_protein_phylo:
         out_dir = Path(cfg["output"]["dir"])
         prefix = cfg["output"].get("prefix", "repseq")
@@ -2835,6 +3095,24 @@ def _write_output(result, qc_report, cfg, input_paths, complete_isolates, segmen
             click.echo(f"Wrote segment-status matrix: {matrix_path.name}")
     except Exception as exc:
         click.echo(f"[segment-status matrix skipped] {exc}", err=True)
+    # Partial-gene-record audit (overrides.partial_records). Written HERE,
+    # after the trees, because the interesting column is which trees each
+    # fragment actually became a leaf of — relaxed gating admits a record,
+    # it does not promise a placement. Only written when ids were listed.
+    try:
+        from .output.report import write_partial_records_tsv
+        out_dir = Path(cfg["output"]["dir"])
+        prefix = cfg["output"].get("prefix", "repseq")
+        partial_path = out_dir / f"{prefix}_partial_records.tsv"
+        if write_partial_records_tsv(
+            cfg, result.representatives, partial_path,
+            qc_report=qc_report, pool=pre_clustering_sequences,
+            trees_built=any(out_dir.rglob("*_tree.xml")),
+        ):
+            out_files.append(partial_path)
+            click.echo(f"Wrote partial-record audit: {partial_path.name}")
+    except Exception as exc:
+        click.echo(f"[partial-record audit skipped] {exc}", err=True)
     # Taxonomic diversity report (pre-QC / pre-clustering / representatives).
     # Written HERE — before the flags + HTML steps below — so collect_flags
     # can read the pre-QC vs post-QC rows of its TSV and raise the "taxa
@@ -3138,6 +3416,7 @@ def _write_output(result, qc_report, cfg, input_paths, complete_isolates, segmen
             phylo_ran=phylo,
             per_protein_ran=per_protein_phylo,
             per_segment_ran=per_segment_phylo,
+            codon_ran=codon_ran,
             pre_cluster_ran=bool(
                 pre_cluster_tree
                 or (cfg.get("phylo", {}) or {})
@@ -3314,8 +3593,9 @@ def _final_summary(result, qc_report, cfg) -> None:
         )
         prefix = cfg.get("output", {}).get("prefix", "repseq")
         click.echo(
-            f"\nWARNING: {len(fails)} database lookup(s) FAILED for a network "
-            f"reason and were not recovered by retrying: {bits}.",
+            f"\nWARNING: {len(fails)} database lookup(s) FAILED (a network "
+            f"problem, or the database did not return the record asked "
+            f"for) and were not recovered by retrying: {bits}.",
             err=True,
         )
         click.echo(
@@ -3540,14 +3820,14 @@ def run_doctor_cmd(config_path, no_network):
 @click.option("--n-select", "-n", default=None, type=click.IntRange(min=1),
               help="Number of representative sequences to select.")
 def run_global(config_path, input_paths, output_dir, prefix, threads, seed,
-               segmented, dry_run, no_resolve, overflow, plot, phylo, per_protein_phylo, per_segment_phylo, source_override, alphabet_for_clustering, concatenate_markers, fast, verbose, pre_cluster_tree, protect_ids, pin_ids, exclude_ids, newick, pdf, annotate_table, annotate_field,threshold, n_select):
+               segmented, dry_run, no_resolve, overflow, plot, phylo, per_protein_phylo, per_segment_phylo, source_override, alphabet_for_clustering, concatenate_markers, fast, verbose, pre_cluster_tree, protect_ids, pin_ids, exclude_ids, partial_ids, newick, pdf, codon_phylo, annotate_table, annotate_field,threshold, n_select):
     """Global mode: cluster at a threshold or select N diverse sequences."""
     if threshold is None and n_select is None:
         raise click.UsageError("Provide --threshold or --n-select.")
 
     cfg = _load_and_validate(config_path, output_dir, prefix, threads, seed,
                              alphabet_for_clustering=alphabet_for_clustering, concatenate_markers=concatenate_markers, fast=fast,
-                             verbose=verbose, protect_ids=protect_ids, pin_ids=pin_ids, exclude_ids=exclude_ids, newick=newick, pdf=pdf,
+                             verbose=verbose, protect_ids=protect_ids, pin_ids=pin_ids, exclude_ids=exclude_ids, partial_ids=partial_ids, newick=newick, pdf=pdf, codon_phylo=codon_phylo,
                              annotate_table=annotate_table, annotate_field=annotate_field)
     if segmented:
         cfg["segmented"]["enabled"] = True
@@ -3558,6 +3838,7 @@ def run_global(config_path, input_paths, output_dir, prefix, threads, seed,
 
     sequences = _load_sequences(input_paths, source_override)
     sequences = _apply_exclusions(sequences, cfg)
+    sequences = _mark_partial_records(sequences, cfg)
     ncbi = _resolve_metadata(sequences, cfg, no_resolve)
     sequences, qc_report = _run_qc(sequences, cfg)
     _populate_genbank_isolate_segment(sequences, cfg, ncbi)
@@ -3590,11 +3871,11 @@ def run_global(config_path, input_paths, output_dir, prefix, threads, seed,
 @click.option("--n-per-group", "-n", required=True, type=click.IntRange(min=1),
               help="Target representatives per taxonomic group.")
 def run_taxonomic1(config_path, input_paths, output_dir, prefix, threads, seed,
-                   segmented, dry_run, no_resolve, overflow, plot, phylo, per_protein_phylo, per_segment_phylo, source_override, alphabet_for_clustering, concatenate_markers, fast, verbose, pre_cluster_tree, protect_ids, pin_ids, exclude_ids, newick, pdf, annotate_table, annotate_field,rank, n_per_group):
+                   segmented, dry_run, no_resolve, overflow, plot, phylo, per_protein_phylo, per_segment_phylo, source_override, alphabet_for_clustering, concatenate_markers, fast, verbose, pre_cluster_tree, protect_ids, pin_ids, exclude_ids, partial_ids, newick, pdf, codon_phylo, annotate_table, annotate_field,rank, n_per_group):
     """Taxonomic mode 1: N representatives per taxonomic rank group."""
     cfg = _load_and_validate(config_path, output_dir, prefix, threads, seed,
                              alphabet_for_clustering=alphabet_for_clustering, concatenate_markers=concatenate_markers, fast=fast,
-                             verbose=verbose, protect_ids=protect_ids, pin_ids=pin_ids, exclude_ids=exclude_ids, newick=newick, pdf=pdf,
+                             verbose=verbose, protect_ids=protect_ids, pin_ids=pin_ids, exclude_ids=exclude_ids, partial_ids=partial_ids, newick=newick, pdf=pdf, codon_phylo=codon_phylo,
                              annotate_table=annotate_table, annotate_field=annotate_field)
     if segmented:
         cfg["segmented"]["enabled"] = True
@@ -3604,6 +3885,7 @@ def run_taxonomic1(config_path, input_paths, output_dir, prefix, threads, seed,
 
     sequences = _load_sequences(input_paths, source_override)
     sequences = _apply_exclusions(sequences, cfg)
+    sequences = _mark_partial_records(sequences, cfg)
     ncbi = _resolve_metadata(sequences, cfg, no_resolve)
     sequences, qc_report = _run_qc(sequences, cfg)
     _populate_genbank_isolate_segment(sequences, cfg, ncbi)
@@ -3634,7 +3916,7 @@ def run_taxonomic1(config_path, input_paths, output_dir, prefix, threads, seed,
 @click.option("--rank-levels", "-r", required=True,
               help='JSON list of {rank, n_per_group} dicts. E.g. \'[{"rank":"family","n_per_group":20},{"rank":"genus","n_per_group":5}]\'')
 def run_taxonomic2(config_path, input_paths, output_dir, prefix, threads, seed,
-                   segmented, dry_run, no_resolve, overflow, plot, phylo, per_protein_phylo, per_segment_phylo, source_override, alphabet_for_clustering, concatenate_markers, fast, verbose, pre_cluster_tree, protect_ids, pin_ids, exclude_ids, newick, pdf, annotate_table, annotate_field,rank_levels):
+                   segmented, dry_run, no_resolve, overflow, plot, phylo, per_protein_phylo, per_segment_phylo, source_override, alphabet_for_clustering, concatenate_markers, fast, verbose, pre_cluster_tree, protect_ids, pin_ids, exclude_ids, partial_ids, newick, pdf, codon_phylo, annotate_table, annotate_field,rank_levels):
     """Taxonomic mode 2: hierarchical multi-rank nested clustering."""
     import json as _json
     try:
@@ -3644,7 +3926,7 @@ def run_taxonomic2(config_path, input_paths, output_dir, prefix, threads, seed,
 
     cfg = _load_and_validate(config_path, output_dir, prefix, threads, seed,
                              alphabet_for_clustering=alphabet_for_clustering, concatenate_markers=concatenate_markers, fast=fast,
-                             verbose=verbose, protect_ids=protect_ids, pin_ids=pin_ids, exclude_ids=exclude_ids, newick=newick, pdf=pdf,
+                             verbose=verbose, protect_ids=protect_ids, pin_ids=pin_ids, exclude_ids=exclude_ids, partial_ids=partial_ids, newick=newick, pdf=pdf, codon_phylo=codon_phylo,
                              annotate_table=annotate_table, annotate_field=annotate_field)
     if segmented:
         cfg["segmented"]["enabled"] = True
@@ -3654,6 +3936,7 @@ def run_taxonomic2(config_path, input_paths, output_dir, prefix, threads, seed,
 
     sequences = _load_sequences(input_paths, source_override)
     sequences = _apply_exclusions(sequences, cfg)
+    sequences = _mark_partial_records(sequences, cfg)
     ncbi = _resolve_metadata(sequences, cfg, no_resolve)
     sequences, qc_report = _run_qc(sequences, cfg)
     _populate_genbank_isolate_segment(sequences, cfg, ncbi)
@@ -3684,11 +3967,11 @@ def run_taxonomic2(config_path, input_paths, output_dir, prefix, threads, seed,
 @click.option("--n-per-host", "-n", required=True, type=click.IntRange(min=1),
               help="Target representatives per host organism.")
 def run_host(config_path, input_paths, output_dir, prefix, threads, seed,
-             segmented, dry_run, no_resolve, overflow, plot, phylo, per_protein_phylo, per_segment_phylo, source_override, alphabet_for_clustering, concatenate_markers, fast, verbose, pre_cluster_tree, protect_ids, pin_ids, exclude_ids, newick, pdf, annotate_table, annotate_field,n_per_host):
+             segmented, dry_run, no_resolve, overflow, plot, phylo, per_protein_phylo, per_segment_phylo, source_override, alphabet_for_clustering, concatenate_markers, fast, verbose, pre_cluster_tree, protect_ids, pin_ids, exclude_ids, partial_ids, newick, pdf, codon_phylo, annotate_table, annotate_field,n_per_host):
     """Host-stratified mode: N representatives per host organism."""
     cfg = _load_and_validate(config_path, output_dir, prefix, threads, seed,
                              alphabet_for_clustering=alphabet_for_clustering, concatenate_markers=concatenate_markers, fast=fast,
-                             verbose=verbose, protect_ids=protect_ids, pin_ids=pin_ids, exclude_ids=exclude_ids, newick=newick, pdf=pdf,
+                             verbose=verbose, protect_ids=protect_ids, pin_ids=pin_ids, exclude_ids=exclude_ids, partial_ids=partial_ids, newick=newick, pdf=pdf, codon_phylo=codon_phylo,
                              annotate_table=annotate_table, annotate_field=annotate_field)
     if segmented:
         cfg["segmented"]["enabled"] = True
@@ -3698,6 +3981,7 @@ def run_host(config_path, input_paths, output_dir, prefix, threads, seed,
 
     sequences = _load_sequences(input_paths, source_override)
     sequences = _apply_exclusions(sequences, cfg)
+    sequences = _mark_partial_records(sequences, cfg)
     ncbi = _resolve_metadata(sequences, cfg, no_resolve)
     sequences, qc_report = _run_qc(sequences, cfg)
     _populate_genbank_isolate_segment(sequences, cfg, ncbi)
@@ -3730,11 +4014,11 @@ def run_host(config_path, input_paths, output_dir, prefix, threads, seed,
 @click.option("--window", default="year",
               help='Time window: "year", "decade", or a number (e.g. "5" for 5-year bins).')
 def run_time(config_path, input_paths, output_dir, prefix, threads, seed,
-             segmented, dry_run, no_resolve, overflow, plot, phylo, per_protein_phylo, per_segment_phylo, source_override, alphabet_for_clustering, concatenate_markers, fast, verbose, pre_cluster_tree, protect_ids, pin_ids, exclude_ids, newick, pdf, annotate_table, annotate_field,n_per_window, window):
+             segmented, dry_run, no_resolve, overflow, plot, phylo, per_protein_phylo, per_segment_phylo, source_override, alphabet_for_clustering, concatenate_markers, fast, verbose, pre_cluster_tree, protect_ids, pin_ids, exclude_ids, partial_ids, newick, pdf, codon_phylo, annotate_table, annotate_field,n_per_window, window):
     """Time-stratified mode: N representatives per time window."""
     cfg = _load_and_validate(config_path, output_dir, prefix, threads, seed,
                              alphabet_for_clustering=alphabet_for_clustering, concatenate_markers=concatenate_markers, fast=fast,
-                             verbose=verbose, protect_ids=protect_ids, pin_ids=pin_ids, exclude_ids=exclude_ids, newick=newick, pdf=pdf,
+                             verbose=verbose, protect_ids=protect_ids, pin_ids=pin_ids, exclude_ids=exclude_ids, partial_ids=partial_ids, newick=newick, pdf=pdf, codon_phylo=codon_phylo,
                              annotate_table=annotate_table, annotate_field=annotate_field)
     if segmented:
         cfg["segmented"]["enabled"] = True
@@ -3744,6 +4028,7 @@ def run_time(config_path, input_paths, output_dir, prefix, threads, seed,
 
     sequences = _load_sequences(input_paths, source_override)
     sequences = _apply_exclusions(sequences, cfg)
+    sequences = _mark_partial_records(sequences, cfg)
     ncbi = _resolve_metadata(sequences, cfg, no_resolve)
     sequences, qc_report = _run_qc(sequences, cfg)
     _populate_genbank_isolate_segment(sequences, cfg, ncbi)
@@ -3774,11 +4059,11 @@ def run_time(config_path, input_paths, output_dir, prefix, threads, seed,
 @click.option("--n-per-country", "-n", required=True, type=click.IntRange(min=1),
               help="Target representatives per country.")
 def run_geographic(config_path, input_paths, output_dir, prefix, threads, seed,
-                   segmented, dry_run, no_resolve, overflow, plot, phylo, per_protein_phylo, per_segment_phylo, source_override, alphabet_for_clustering, concatenate_markers, fast, verbose, pre_cluster_tree, protect_ids, pin_ids, exclude_ids, newick, pdf, annotate_table, annotate_field,n_per_country):
+                   segmented, dry_run, no_resolve, overflow, plot, phylo, per_protein_phylo, per_segment_phylo, source_override, alphabet_for_clustering, concatenate_markers, fast, verbose, pre_cluster_tree, protect_ids, pin_ids, exclude_ids, partial_ids, newick, pdf, codon_phylo, annotate_table, annotate_field,n_per_country):
     """Geographic mode: N representatives per country."""
     cfg = _load_and_validate(config_path, output_dir, prefix, threads, seed,
                              alphabet_for_clustering=alphabet_for_clustering, concatenate_markers=concatenate_markers, fast=fast,
-                             verbose=verbose, protect_ids=protect_ids, pin_ids=pin_ids, exclude_ids=exclude_ids, newick=newick, pdf=pdf,
+                             verbose=verbose, protect_ids=protect_ids, pin_ids=pin_ids, exclude_ids=exclude_ids, partial_ids=partial_ids, newick=newick, pdf=pdf, codon_phylo=codon_phylo,
                              annotate_table=annotate_table, annotate_field=annotate_field)
     if segmented:
         cfg["segmented"]["enabled"] = True
@@ -3788,6 +4073,7 @@ def run_geographic(config_path, input_paths, output_dir, prefix, threads, seed,
 
     sequences = _load_sequences(input_paths, source_override)
     sequences = _apply_exclusions(sequences, cfg)
+    sequences = _mark_partial_records(sequences, cfg)
     ncbi = _resolve_metadata(sequences, cfg, no_resolve)
     sequences, qc_report = _run_qc(sequences, cfg)
     _populate_genbank_isolate_segment(sequences, cfg, ncbi)
@@ -3841,7 +4127,7 @@ _METADATA_TABLE_HELP = (
               help="Regex to extract the field value from FASTA headers "
                    "(segmented: the original per-segment headers).")
 def run_custom(config_path, input_paths, output_dir, prefix, threads, seed,
-               segmented, dry_run, no_resolve, overflow, plot, phylo, per_protein_phylo, per_segment_phylo, source_override, alphabet_for_clustering, concatenate_markers, fast, verbose, pre_cluster_tree, protect_ids, pin_ids, exclude_ids, newick, pdf, annotate_table, annotate_field,field, n_per_group,
+               segmented, dry_run, no_resolve, overflow, plot, phylo, per_protein_phylo, per_segment_phylo, source_override, alphabet_for_clustering, concatenate_markers, fast, verbose, pre_cluster_tree, protect_ids, pin_ids, exclude_ids, partial_ids, newick, pdf, codon_phylo, annotate_table, annotate_field,field, n_per_group,
                metadata_table, field_regex):
     """Custom metadata mode: group by any field or metadata table column.
 
@@ -3863,7 +4149,7 @@ def run_custom(config_path, input_paths, output_dir, prefix, threads, seed,
     """
     cfg = _load_and_validate(config_path, output_dir, prefix, threads, seed,
                              alphabet_for_clustering=alphabet_for_clustering, concatenate_markers=concatenate_markers, fast=fast,
-                             verbose=verbose, protect_ids=protect_ids, pin_ids=pin_ids, exclude_ids=exclude_ids, newick=newick, pdf=pdf,
+                             verbose=verbose, protect_ids=protect_ids, pin_ids=pin_ids, exclude_ids=exclude_ids, partial_ids=partial_ids, newick=newick, pdf=pdf, codon_phylo=codon_phylo,
                              annotate_table=annotate_table, annotate_field=annotate_field)
     if segmented:
         cfg["segmented"]["enabled"] = True
@@ -3883,6 +4169,7 @@ def run_custom(config_path, input_paths, output_dir, prefix, threads, seed,
 
     sequences = _load_sequences(input_paths, source_override)
     sequences = _apply_exclusions(sequences, cfg)
+    sequences = _mark_partial_records(sequences, cfg)
     ncbi = _resolve_metadata(sequences, cfg, no_resolve)
     sequences, qc_report = _run_qc(
         sequences, cfg, label_sources=mode.table_label_sources())
@@ -3916,7 +4203,7 @@ def run_custom(config_path, input_paths, output_dir, prefix, threads, seed,
 @click.option("--metadata-table", default=None,
               help=_METADATA_TABLE_HELP)
 def run_hybrid(config_path, input_paths, output_dir, prefix, threads, seed,
-               segmented, dry_run, no_resolve, overflow, plot, phylo, per_protein_phylo, per_segment_phylo, source_override, alphabet_for_clustering, concatenate_markers, fast, verbose, pre_cluster_tree, protect_ids, pin_ids, exclude_ids, newick, pdf, annotate_table, annotate_field,fields, n_per_group,
+               segmented, dry_run, no_resolve, overflow, plot, phylo, per_protein_phylo, per_segment_phylo, source_override, alphabet_for_clustering, concatenate_markers, fast, verbose, pre_cluster_tree, protect_ids, pin_ids, exclude_ids, partial_ids, newick, pdf, codon_phylo, annotate_table, annotate_field,fields, n_per_group,
                metadata_table):
     """Hybrid mode: multi-dimensional stratification (e.g. genus × host × year).
 
@@ -3929,7 +4216,7 @@ def run_hybrid(config_path, input_paths, output_dir, prefix, threads, seed,
     field_list = [f.strip() for f in fields.split(",")]
     cfg = _load_and_validate(config_path, output_dir, prefix, threads, seed,
                              alphabet_for_clustering=alphabet_for_clustering, concatenate_markers=concatenate_markers, fast=fast,
-                             verbose=verbose, protect_ids=protect_ids, pin_ids=pin_ids, exclude_ids=exclude_ids, newick=newick, pdf=pdf,
+                             verbose=verbose, protect_ids=protect_ids, pin_ids=pin_ids, exclude_ids=exclude_ids, partial_ids=partial_ids, newick=newick, pdf=pdf, codon_phylo=codon_phylo,
                              annotate_table=annotate_table, annotate_field=annotate_field)
     if segmented:
         cfg["segmented"]["enabled"] = True
@@ -3947,6 +4234,7 @@ def run_hybrid(config_path, input_paths, output_dir, prefix, threads, seed,
 
     sequences = _load_sequences(input_paths, source_override)
     sequences = _apply_exclusions(sequences, cfg)
+    sequences = _mark_partial_records(sequences, cfg)
     ncbi = _resolve_metadata(sequences, cfg, no_resolve)
     sequences, qc_report = _run_qc(
         sequences, cfg, label_sources=mode.table_label_sources())
@@ -4006,8 +4294,9 @@ def cache_stats(config_path):
               help="Path to YAML config file (locates the cache directory).")
 @click.option("--source", default=None,
               help=(
-                  "Clear only this source. Common values: 'ncbi_taxonomy' "
-                  "(lineages), 'ncbi_proteins' (GenBank CDS records), "
+                  "Clear only this source. Common values: 'ncbi_nuccore' "
+                  "(per-accession metadata), 'ncbi_taxonomy' (lineages), "
+                  "'ncbi_proteins' (GenBank CDS records), "
                   "'ncbi_nuc_seq' (nucleotide bodies for `repseq replay`), "
                   "'uniprot' (UniProt entries), 'hmmscan' (HMM hit lists). "
                   "Run 'repseq cache stats' to see which sources are present."
@@ -4025,7 +4314,10 @@ def cache_clear(config_path, source):
 @click.option("--config", "-c", "config_path", default=None,
               help="Path to YAML config file (locates the cache directory).")
 def cache_purge(config_path):
-    """Remove expired cache entries (older than taxonomy.cache_ttl_days)."""
+    """Remove cache entries older than 90 days.
+
+    Always 90 days: this command does not read taxonomy.cache_ttl_days.
+    """
     cfg = load_config(config_path)
     cache = TaxonomyCache(cfg["cache_dir"])
     n = cache.purge_expired()

@@ -15,6 +15,13 @@ Two capabilities over one id list, independently toggled:
   appear among the representatives, regardless of how clustering would have
   collapsed them (:func:`apply_force_select`).
 
+A fourth capability, **partial_records** (:class:`PartialRecordPolicy`),
+relaxes the HMM tier's short-match gating for explicitly listed partial-GENE
+records so they can reach the tree of the gene they span — for those records
+only. It too carries its own dedicated id list
+(``overrides.partial_records.ids`` / ``ids_file``), and listing an id there
+implicitly waives :data:`PARTIAL_IMPLIED_STAGES`.
+
 A third capability, **exclude** (:func:`apply_exclusions`), is the mirror
 image: named sequences are dropped from the input the moment it is read —
 before metadata resolution, QC, or clustering — exactly as if they had been
@@ -70,6 +77,23 @@ QC_PROTECT_STAGES: tuple[str, ...] = (
     # (clustering, FASTA, trees, supermatrix) then uses that real protein.
     # Was "marker_length" in v0.76.0; the old token is a hard config error.
     "marker_quality",
+)
+
+# Stages that ``overrides.partial_records`` waives IMPLICITLY, without
+# ``protect_qc`` and without the id appearing in the shared keep list. A
+# partial-gene record fails all of these by construction — it is shorter than
+# any genome bound, outside any marker ``length_aa`` range, and 5'-truncated —
+# so requiring a second, separate knob for a consequence the first one
+# entails is the trap the ``require_met_start`` design note warns about: a
+# config that misses one knob looks normal and quietly drops the record.
+# Nothing is hidden by the implication — the leaf carries a ``[partial] ``
+# prefix and the record is listed in ``{prefix}_partial_records.tsv``.
+# ``annotation`` is among them because the default keyword filter exists to
+# remove exactly these records: a GenBank partial record's title says
+# "partial cds", so without the waiver a listed fragment is dropped before
+# it ever reaches the HMM tier.
+PARTIAL_IMPLIED_STAGES: frozenset[str] = frozenset(
+    {"length", "annotation", "marker_quality"}
 )
 
 _WS = re.compile(r"\s+")
@@ -194,10 +218,17 @@ class ProtectionPolicy:
     """Decides whether a sequence is protected (QC) and/or pinned (selection)."""
 
     def __init__(self, ids: frozenset[str], stages: frozenset[str], enabled: bool,
-                 *, force_select: bool = False, raw_ids: tuple[str, ...] = ()):
+                 *, force_select: bool = False, raw_ids: tuple[str, ...] = (),
+                 partial_ids: frozenset[str] = frozenset()):
         self.ids = ids
         self.stages = stages
         self.raw_ids = raw_ids
+        # Partial-gene records (overrides.partial_records) are protected
+        # against PARTIAL_IMPLIED_STAGES on their own, with no protect_qc
+        # and no entry in the shared keep list. Kept as a SEPARATE set
+        # rather than unioned into `ids`: folding them in would also widen
+        # protection for every other listed id to those stages.
+        self.partial_ids = partial_ids
         # Each capability is active only when its flag is on AND at least one
         # id is listed — an empty list protects / pins nothing.
         self.enabled = bool(enabled and ids)
@@ -220,6 +251,7 @@ class ProtectionPolicy:
                 enabled=rt.get("protect_qc", False),
                 force_select=rt.get("force_select", False),
                 raw_ids=rt.get("raw_ids", ()),
+                partial_ids=rt.get("partial_ids", frozenset()),
             )
         ov = cfg.get("overrides") or {}
         return cls(
@@ -228,21 +260,50 @@ class ProtectionPolicy:
             enabled=bool(ov.get("protect_qc", False)),
             force_select=bool(ov.get("force_select", False)),
             raw_ids=resolve_raw_ids(ov),
+            partial_ids=resolve_ids(ov.get("partial_records") or {}),
         )
 
-    def _matches(self, seq) -> bool:
+    @staticmethod
+    def _matches_in(seq, ids: frozenset[str]) -> bool:
         for key in (getattr(seq, "accession", None), getattr(seq, "id", None),
                     getattr(seq, "isolate_id", None)):
             n = _norm_id(key)
-            if n is not None and (n in self.ids or _strip_version(n) in self.ids):
+            if n is not None and (n in ids or _strip_version(n) in ids):
                 return True
         return False
 
+    def _matches(self, seq) -> bool:
+        return self._matches_in(seq, self.ids)
+
+    def _partial_waives(self, seq, stage: str) -> bool:
+        """True iff ``seq`` is a listed partial record and ``stage`` is one
+        of the stages that listing implicitly waives."""
+        if stage not in PARTIAL_IMPLIED_STAGES:
+            return False
+        # Read the stamped flag, never re-match the id list: an id match
+        # also compares isolate_id, which is empty when the flag is stamped
+        # and filled in later, so the two could disagree.
+        return record_is_partial(seq)
+
     def protects(self, seq, stage: str) -> bool:
         """True iff ``seq`` is protected against removal at ``stage``."""
+        if self._partial_waives(seq, stage):
+            return True
         if not self.enabled or stage not in self.stages:
             return False
         return self._matches(seq)
+
+    def kept_by(self, seqs, stage: str) -> str:
+        """Which setting protects ``seqs`` (one record or several) at
+        ``stage``: ``"protect_qc"`` when the force-keep list covers it,
+        else ``"partial_records"`` (the implied waiver). Call only after
+        :meth:`protects` / :meth:`protects_any` returned True."""
+        if not isinstance(seqs, (list, tuple)):
+            seqs = [seqs]
+        if (self.enabled and stage in self.stages
+                and any(self._matches(s) for s in seqs)):
+            return "protect_qc"
+        return "partial_records"
 
     def protects_any(self, seqs: Iterable, stage: str) -> bool:
         """True iff any sequence in ``seqs`` is protected against ``stage``.
@@ -251,6 +312,10 @@ class ProtectionPolicy:
         protein-quality, HMM) where naming any one segment protects the
         whole isolate from being dropped.
         """
+        seqs = list(seqs)
+        if stage in PARTIAL_IMPLIED_STAGES:
+            if any(record_is_partial(s) for s in seqs):
+                return True
         if not self.enabled or stage not in self.stages:
             return False
         return any(self._matches(s) for s in seqs)
@@ -258,6 +323,138 @@ class ProtectionPolicy:
     def pins(self, seq) -> bool:
         """True iff ``seq`` is force-selected (guaranteed a representative)."""
         return self.force_select and self._matches(seq)
+
+
+def record_is_partial(seq) -> bool:
+    """True iff ``seq`` is a listed partial-gene record.
+
+    Reads the ``partial_record`` flag stamped once by
+    ``cli._mark_partial_records``, so a writer needs neither the config nor
+    the policy. A segmented CONCAT counts as partial when ANY of its
+    segments does — the same "any segment" rule the QC waivers use.
+    """
+    if getattr(seq, "partial_record", False):
+        return True
+    return any(
+        getattr(s, "partial_record", False)
+        for s in (getattr(seq, "concat_segments", None) or [])
+    )
+
+
+def record_ids(seq) -> list[str]:
+    """The ids a user could have listed ``seq`` under: accession, then id."""
+    out: list[str] = []
+    for v in (getattr(seq, "accession", None), getattr(seq, "id", None)):
+        if v and v not in out:
+            out.append(v)
+    return out
+
+
+def partial_record_ids(seq) -> list[str]:
+    """Ids of the listed partial-gene records ``seq`` stands for: itself,
+    and for a segmented CONCAT each of its partial segments (a CONCAT has
+    no accession of its own, so its id alone would match no listed id)."""
+    out: list[str] = []
+    for s in [seq, *(getattr(seq, "concat_segments", None) or [])]:
+        if getattr(s, "partial_record", False):
+            out.extend(i for i in record_ids(s) if i not in out)
+    return out
+
+
+class PartialRecordPolicy:
+    """Relaxed HMM gating for explicitly listed partial-GENE records.
+
+    A partial-gene record (an N-gene amplicon, an nsp12 fragment) carries an
+    unambiguous HMM match over a short stretch. The tier rejects it not on
+    the SCORE — which is typically far above the GA cutoff — but on
+    ``hmm.relative_length_cutoff``, the fraction of the HMM model the hit
+    spans, and (for a multidomain token) on the absence of the domains the
+    fragment does not reach. This policy relaxes exactly those two things,
+    plus a polyprotein spec's parent-CDS floor, **for the listed records
+    only**: every other record's gating is byte-identical to a run without
+    the block, so adding a fragment cannot change which CDS any complete
+    genome contributes. (Selection is another matter: the fragments join
+    the clustered pool, and a borderline cluster membership can move.)
+
+    The relaxation is applied where the per-hit ``passing`` flag is set
+    (``cli._run_hmm_qc`` and ``clustering.marker._ensure_passing_flags``),
+    so every downstream consumer keeps reading one flag — the single source
+    of truth the flag exists to provide. Listed records additionally get
+    ``partial_ok`` on each hit, which is what tells
+    :func:`repseq.hmm.runner.cds_satisfies_token` and the polyprotein
+    slicer that a subset of a multidomain token is acceptable here.
+
+    Scope note: the relaxation is per RECORD, not per spec. That is
+    deliberate — the genome-length filter removes a partial record before
+    the HMM tier is reached, and that protection is keyed to an explicit id
+    list, so a per-spec threshold could never admit a newly deposited
+    fragment on its own. One list, one place to edit.
+    """
+
+    def __init__(self, ids: frozenset[str], *, min_coverage: float = 0.15,
+                 allow_partial_architecture: bool = True,
+                 min_peptides_hit: int = 1,
+                 raw_ids: tuple[str, ...] = ()):
+        self.ids = ids
+        self.min_coverage = float(min_coverage)
+        self.allow_partial_architecture = bool(allow_partial_architecture)
+        self.min_peptides_hit = int(min_peptides_hit)
+        self.raw_ids = raw_ids
+        self.enabled = bool(ids)
+
+    @classmethod
+    def from_cfg(cls, cfg: dict[str, Any]) -> "PartialRecordPolicy":
+        """Build a policy from ``cfg``.
+
+        Prefers the pre-resolved ``cfg["_overrides_runtime"]`` cache (one
+        id-file read per run); falls back to resolving the block inline so
+        library callers and tests work without the CLI driver.
+        """
+        rt = cfg.get("_overrides_runtime")
+        if rt is not None and "partial_ids" in rt:
+            return cls(
+                ids=rt.get("partial_ids", frozenset()),
+                min_coverage=rt.get("partial_min_coverage", 0.15),
+                allow_partial_architecture=rt.get(
+                    "partial_allow_architecture", True),
+                min_peptides_hit=rt.get("partial_min_peptides_hit", 1),
+                raw_ids=rt.get("partial_raw_ids", ()),
+            )
+        pr = (cfg.get("overrides") or {}).get("partial_records") or {}
+        return cls(
+            ids=resolve_ids(pr),
+            min_coverage=pr.get("min_coverage", 0.15),
+            allow_partial_architecture=pr.get("allow_partial_architecture", True),
+            min_peptides_hit=pr.get("min_peptides_hit", 1),
+            raw_ids=resolve_raw_ids(pr),
+        )
+
+    def matches(self, seq) -> bool:
+        """True iff ``seq`` is one of the listed partial records.
+
+        For STAMPING only (``cli._mark_partial_records``). Every later
+        stage reads :func:`record_is_partial`.
+        """
+        if not self.enabled:
+            return False
+        return ProtectionPolicy._matches_in(seq, self.ids)
+
+    def matches_id(self, value: Optional[str]) -> bool:
+        """True iff a bare accession / id string is listed."""
+        if not self.enabled:
+            return False
+        n = _norm_id(value)
+        if n is None:
+            return False
+        return n in self.ids or _strip_version(n) in self.ids
+
+    def coverage_for(self, seq, default: float) -> float:
+        """Coverage cutoff to apply to ``seq``'s hits."""
+        return self.min_coverage if record_is_partial(seq) else default
+
+    def min_peptides_hit_for(self, seq, default: int) -> int:
+        """Parent-CDS identification floor to apply to ``seq``."""
+        return self.min_peptides_hit if record_is_partial(seq) else default
 
 
 def protected_keep(seq, stage: str, reason: str, policy: Optional[ProtectionPolicy],
@@ -270,7 +467,9 @@ def protected_keep(seq, stage: str, reason: str, policy: Optional[ProtectionPoli
     removal bookkeeping. Returns ``False`` (and records nothing) otherwise.
     """
     if policy is not None and policy.protects(seq, stage):
-        report.add_protected(seq.id, stage, reason)
+        report.add_protected(
+            seq.id, stage, reason, via=policy.kept_by(seq, stage),
+        )
         return True
     return False
 

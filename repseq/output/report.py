@@ -18,6 +18,7 @@ import yaml
 from ..config import get_virus_config
 from ..hmm.runner import coverage_of
 from ..models import QCReport, RunResult, Sequence
+from ..overrides import record_is_partial
 
 
 # A field value bound for a TSV row must contain neither tabs (column
@@ -155,11 +156,13 @@ def write_qc_tsv(qc_report: QCReport, path: Path) -> None:
 
 
 def write_overrides_tsv(qc_report: QCReport, path: Path) -> bool:
-    """Write the force-keep audit TSV (overrides.protect_qc).
+    """Write the kept-despite-QC audit TSV.
 
-    One row per (sequence, stage) the override list rescued from removal:
-    ``id``, the ``stage`` it was protected against, and the
-    ``would_be_reason`` it would otherwise have been dropped for. Returns
+    One row per (sequence, stage) rescued from removal: ``id``, the
+    ``stage`` it was protected against, the ``would_be_reason`` it would
+    otherwise have been dropped for, and ``kept_by`` — ``protect_qc`` (the
+    force-keep list) or ``partial_records`` (the waiver that comes with
+    listing a partial-gene record). Returns
     ``False`` (writing nothing) when no sequence was protected, so a run
     without overrides leaves no empty file behind.
     """
@@ -167,11 +170,12 @@ def write_overrides_tsv(qc_report: QCReport, path: Path) -> bool:
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w") as fh:
-        fh.write("id\tstage\twould_be_reason\n")
+        fh.write("id\tstage\twould_be_reason\tkept_by\n")
         for entry in qc_report.protected:
             fh.write(
                 f"{_tsv_safe(entry['id'])}\t{_tsv_safe(entry['stage'])}\t"
-                f"{_tsv_safe(entry['reason'])}\n"
+                f"{_tsv_safe(entry['reason'])}\t"
+                f"{_tsv_safe(entry.get('via', 'protect_qc'))}\n"
             )
     return True
 
@@ -287,6 +291,162 @@ def write_excluded_tsv(cfg: dict[str, Any], path: Path) -> bool:
                 f"{_tsv_safe(entry['id'])}\t{_tsv_safe(entry['action'])}\t"
                 f"{_tsv_safe(entry.get('detail', ''))}\n"
             )
+    return True
+
+
+def write_partial_records_tsv(
+    cfg: dict[str, Any],
+    representatives: list[Sequence],
+    path: Path,
+    *,
+    qc_report: Optional[QCReport] = None,
+    pool: Optional[list[Sequence]] = None,
+    trees_built: Optional[bool] = None,
+) -> bool:
+    """Write the partial-gene-record audit TSV (overrides.partial_records).
+
+    One row per LISTED id — including the ones that never reached a tree,
+    which is the point of the table: relaxed gating is not a guarantee, and
+    a fragment that was admitted but placed nowhere must be visible rather
+    than inferred from a tree's leaf count. Columns:
+
+    ``id``, ``found_in_input``, ``selected_as_representative``, ``n_trees``,
+    ``trees`` (``;``-separated), ``min_coverage``,
+    ``allow_partial_architecture``, ``qc_reason``, ``status``.
+
+    ``status`` reports what is KNOWN, never a guessed cause:
+
+    * ``placed`` — a leaf in at least one tree;
+    * ``no_tree`` — a representative, trees were built, none holds it;
+    * ``no_tree_built`` — a representative, and this run built no tree;
+    * ``not_representative`` — still in the dataset at clustering, but it
+      won no representative slot (the one case a pin fixes);
+    * ``removed_by_qc`` — a QC step removed it; ``qc_reason`` says which;
+    * ``not_in_pool`` — gone before clustering with no recorded QC reason
+      (an exact duplicate of another record, typically);
+    * ``not_in_input``.
+
+    ``qc_report`` / ``pool`` (the records handed to clustering) separate the
+    last three; without them a record that is not a representative is
+    reported as ``not_representative``, the most that is then known.
+    ``trees_built`` says whether any tree exists (``None`` = unknown, read
+    as yes).
+
+    Returns ``False``, writing nothing, when no ids were listed.
+    """
+    rt = cfg.get("_partial_runtime") or {}
+    listed = list(rt.get("listed") or [])
+    if not listed:
+        return False
+
+    from ..overrides import _norm_id, _strip_version
+
+    def _key(value: Optional[str]) -> Optional[str]:
+        n = _norm_id(value)
+        return _strip_version(n) if n else n
+
+    def _keys_of(seqs) -> set[Optional[str]]:
+        # A segmented member is a CONCAT, whose own id no user listed: the
+        # listed accession is one of its segments'.
+        out: set[Optional[str]] = set()
+        for seq in seqs or []:
+            for s in [seq, *(getattr(seq, "concat_segments", None) or [])]:
+                out.add(_key(getattr(s, "id", None)))
+                if getattr(s, "accession", None):
+                    out.add(_key(s.accession))
+        return out
+
+    # Which listed ids made it into the input, the pool and the rep set.
+    matched = {_key(i) for i in (rt.get("matched_ids") or [])}
+    rep_keys = _keys_of(r for r in representatives or [] if record_is_partial(r))
+    pool_keys = _keys_of(pool) if pool is not None else None
+    qc_reasons: dict[Optional[str], str] = {}
+    if qc_report is not None:
+        for d in qc_report.details:
+            qc_reasons.setdefault(_key(d.get("id")), d.get("reason") or "")
+
+    # Which trees each fragment actually became a leaf of.
+    trees_by_id: dict[Optional[str], list[str]] = {}
+    for label, info in sorted((rt.get("trees") or {}).items()):
+        for rid in {
+            _key(i) for i in (
+                list(info.get("fragment_ids") or [])
+                + list(info.get("record_ids") or [])
+            )
+        }:
+            trees_by_id.setdefault(rid, []).append(label)
+
+    statuses: list[tuple[str, str]] = []
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as fh:
+        fh.write(
+            "id\tfound_in_input\tselected_as_representative\tn_trees\t"
+            "trees\tmin_coverage\tallow_partial_architecture\tqc_reason\t"
+            "status\n"
+        )
+        for raw in listed:
+            k = _key(raw)
+            in_input = k in matched
+            is_rep = k in rep_keys
+            trees = sorted(trees_by_id.get(k, []))
+            reason = ""
+            if trees:
+                status = "placed"
+            elif not in_input:
+                status = "not_in_input"
+            elif is_rep:
+                status = "no_tree" if trees_built is not False else "no_tree_built"
+            elif k in qc_reasons:
+                status = "removed_by_qc"
+                reason = qc_reasons[k]
+            elif pool_keys is not None and k not in pool_keys:
+                status = "not_in_pool"
+            else:
+                status = "not_representative"
+            statuses.append((raw, status))
+            fh.write(
+                f"{_tsv_safe(raw)}\t{_tsv_bool(in_input)}\t"
+                f"{_tsv_bool(is_rep)}\t{len(trees)}\t"
+                f"{_tsv_safe(';'.join(trees))}\t"
+                f"{rt.get('min_coverage', '')}\t"
+                f"{_tsv_bool(bool(rt.get('allow_partial_architecture')))}\t"
+                f"{_tsv_safe(reason)}\t"
+                f"{_tsv_safe(status)}\n"
+            )
+
+    def _some(ids: list[str]) -> str:
+        return ", ".join(ids[:10]) + (" …" if len(ids) > 10 else "")
+
+    # The feature's quiet failure mode: the record survived QC on the implied
+    # waivers but lost its cluster's representative slot, so it reaches no
+    # output at all. Protection and selection are deliberately separate
+    # (a pin is `overrides.force_select`), so repseq cannot fix this on its
+    # own — but it must not let a record the user called important disappear
+    # without saying so.
+    lost = [r for r, s in statuses if s == "not_representative"]
+    if lost:
+        print(
+            f"[warning] {len(lost)} partial-gene record(s) survived QC but "
+            f"were not selected as representatives: {_some(lost)}. Relaxed "
+            f"gating keeps a record IN; it does not pin it. To guarantee it "
+            f"reaches the outputs, list the same id under "
+            f"overrides.force_select (--pin-ids). See {path.name}.",
+            file=sys.stderr,
+        )
+    # A pin cannot bring back a record QC removed, so these get their own
+    # message with the step that removed them, not the pin advice.
+    gone = [r for r, s in statuses if s in ("removed_by_qc", "not_in_pool")]
+    if gone:
+        print(
+            f"[warning] {len(gone)} listed partial-gene record(s) were "
+            f"removed before clustering: {_some(gone)}. Listing a record "
+            f"relaxes the length, annotation-keyword, marker and HMM-coverage "
+            f"checks only; the qc_reason column of {path.name} names the step "
+            f"that removed each one (blank = no QC step recorded it, e.g. an "
+            f"exact duplicate). To keep one regardless, add it to "
+            f"overrides.protect_qc (--protect-ids).",
+            file=sys.stderr,
+        )
     return True
 
 
@@ -464,6 +624,14 @@ def _identity_tag_specs(
         ("host", parent_seq.host),
         ("subtype", parent_seq.subtype),
     ])
+    # Partial-gene record (overrides.partial_records): emitted ONLY when
+    # true, so every existing header stays byte-identical. It belongs on the
+    # protein FASTA because that is where a fragment is least obvious — the
+    # sequence simply looks short — and it mirrors the leaf's
+    # repseq:partial_match property, as the tag ladder and the tree must
+    # never disagree.
+    if record_is_partial(parent_seq):
+        specs.append(("partial_match", "true"))
     specs.extend(parent_seq.label_items())
     return specs
 
@@ -647,6 +815,7 @@ def _write_specs_to_fastas(
         build_extra_pick_context,
         build_marker_bounds_context,
         overlap_tolerance_from_cfg,
+        partial_in_scope,
         pick_extra_cds,
     )
 
@@ -699,6 +868,7 @@ def _write_specs_to_fastas(
                 cds, set_aside = pick_extra_cds(
                     proteins, family_label, hmm_tokens, aliases, segment, extra_ctx,
                     partial(extra_ctx.exempt, rep),
+                    waive_restrictions=partial_in_scope(rep, segment),
                 )
                 set_aside_rows.extend((isolate_id, p, why) for p, why in set_aside)
             else:
@@ -913,6 +1083,24 @@ def _polyprotein_proteins(rep: Sequence, segment: Optional[str]) -> list[dict]:
     return []
 
 
+def _partial_floor(seq: Sequence, spec, cfg: dict) -> Optional[int]:
+    """Parent-CDS identification floor for ``seq``, or ``None`` for the
+    spec's own ``min_peptides_hit``.
+
+    A record listed under ``overrides.partial_records`` is a fragment of
+    the gene, so it carries only one or two of a polyprotein's declared
+    peptides and the spec's floor would reject it as the parent CDS before
+    any peptide could be cut out. Returns ``None`` — meaning "use the
+    spec's value" — for every other record, so the slicing of complete
+    genomes is untouched.
+    """
+    from ..overrides import PartialRecordPolicy, record_is_partial
+
+    if record_is_partial(seq):
+        return PartialRecordPolicy.from_cfg(cfg or {}).min_peptides_hit
+    return None
+
+
 def _polyprotein_parent_seq(rep: Sequence, segment: Optional[str]) -> Sequence:
     """The Sequence whose metadata drives the peptide FASTA header tags.
 
@@ -990,6 +1178,7 @@ def write_polyprotein_outputs(
                     isolate_id = parts[1]
             parent_cds, sliced = slice_polyprotein(
                 proteins, spec, overlap_tolerance=overlap_tol,
+                min_peptides_hit=_partial_floor(rep, spec, cfg),
             )
             records.append((parent_seq, isolate_id, sliced, parent_cds))
 
@@ -1995,7 +2184,9 @@ def _coverage_data_per_taxon(
     :func:`phylo.per_protein.pick_extra_cds`, and for cluster markers the
     marker ``length_aa`` + protection rule carried on ``extra_ctx``.
     """
-    from ..phylo.per_protein import pick_extra_cds, pick_marker_cds
+    from ..phylo.per_protein import (
+        partial_in_scope, pick_extra_cds, pick_marker_cds,
+    )
 
     marker_ctx = getattr(extra_ctx, "marker_ctx", None)
 
@@ -2016,6 +2207,7 @@ def _coverage_data_per_taxon(
                 cds, _set_aside = pick_extra_cds(
                     proteins, label, tokens, aliases, segment, extra_ctx,
                     partial(extra_ctx.exempt, seq),
+                    waive_restrictions=partial_in_scope(seq, segment),
                 )
             elif marker_ctx is not None:
                 cds = marker_ctx.pick(
@@ -2382,6 +2574,7 @@ def _polyprotein_coverage_data_per_taxon(
     spec,
     rank: str,
     overlap_tolerance: int,
+    cfg: Optional[dict] = None,
 ) -> tuple[dict[str, int], dict[str, list[list[int]]]]:
     """Per-taxon coverage + length data for one polyprotein spec.
 
@@ -2413,6 +2606,7 @@ def _polyprotein_coverage_data_per_taxon(
             continue
         _parent, sliced = slice_polyprotein(
             proteins, spec, overlap_tolerance=overlap_tolerance,
+            min_peptides_hit=_partial_floor(seq, spec, cfg or {}),
         )
         for s in sliced:
             if s.status not in ("ok", "overlap"):
@@ -2556,7 +2750,7 @@ def find_polyprotein_coverage_walls(
     spec_peptides: dict[str, list[str]] = {}
     for spec in specs:
         t_totals, t_lengths = _polyprotein_coverage_data_per_taxon(
-            reps, spec, rank, overlap_tolerance=tol,
+            reps, spec, rank, overlap_tolerance=tol, cfg=cfg,
         )
         spec_peptides[spec.name] = [p.name for p in spec.peptides]
         for taxon, n in t_totals.items():
@@ -2646,10 +2840,10 @@ def write_polyprotein_taxonomic_report(
         rank_printed_any = False
         for rank in _PROTEIN_REPORT_RANKS:
             b_totals, b_lengths = _polyprotein_coverage_data_per_taxon(
-                before_seqs, spec, rank, overlap_tolerance=tol,
+                before_seqs, spec, rank, overlap_tolerance=tol, cfg=cfg,
             )
             a_totals, a_lengths = _polyprotein_coverage_data_per_taxon(
-                after_seqs, spec, rank, overlap_tolerance=tol,
+                after_seqs, spec, rank, overlap_tolerance=tol, cfg=cfg,
             )
             n_distinct = len(b_totals)
             if n_distinct == 0:
@@ -2997,10 +3191,10 @@ def write_polyprotein_taxonomic_report_tsv(
         for spec in specs:
             for rank in _PROTEIN_REPORT_RANKS:
                 b_totals, b_lengths = _polyprotein_coverage_data_per_taxon(
-                    before_seqs, spec, rank, overlap_tolerance=tol,
+                    before_seqs, spec, rank, overlap_tolerance=tol, cfg=cfg,
                 )
                 a_totals, a_lengths = _polyprotein_coverage_data_per_taxon(
-                    after_seqs, spec, rank, overlap_tolerance=tol,
+                    after_seqs, spec, rank, overlap_tolerance=tol, cfg=cfg,
                 )
                 for pool_label, totals, lengths in (
                     ("post_qc", b_totals, b_lengths),
